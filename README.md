@@ -236,6 +236,17 @@ aggregator). See *Running your own cluster* in
 Grayline is developed primarily with [Claude Code](https://claude.com/claude-code)
 as the agentic coding tool. Contributions and forks welcome.
 
+Because Grayline is largely AI-built, its design rules are written down rather
+than held in one head. Two documents govern changes — read them before touching
+the code (or pointing an agent at it):
+
+- **[CONSTITUTION.md](CONSTITUTION.md)** — what Grayline is and isn't, and the
+  inviolable invariants (spot precedence, worked-vs-confirmed, per-band award
+  scope) that are easy to "fix" back into bugs if you don't know why they exist.
+- **[AGENTS.md](AGENTS.md)** — the practical operating manual: module map, run/
+  restart mechanics, the data-source truth model, and a pre-submit invariant
+  checklist.
+
 ## License
 
 Copyright (c) 2026 Fred Krause (WF8Z).
