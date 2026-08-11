@@ -970,7 +970,7 @@ def _eval_needed(call: str, band: str) -> bool:
     except Exception:
         return False
 
-def _decoder_eval(window_sec: int = 1800) -> dict:
+def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
     """Pairwise A/B comparison of every decoder feeding Grayline, over the last
     window_sec, from _eval_decodes. Segments uniques into raw / AP / hash and
     flags needed (new DXCC-slot) raw catches."""
@@ -979,7 +979,9 @@ def _decoder_eval(window_sec: int = 1800) -> dict:
     with _eval_decodes_lock:
         snap = [d for d in _eval_decodes if d.get("ts", 0) >= cutoff]
     from collections import defaultdict
+    exclude = set(exclude or [])
     totals = defaultdict(int)
+    dec_bands = defaultdict(set)
     sig = {}
     for d in snap:
         cid = d.get("client_id") or "?"
@@ -991,11 +993,12 @@ def _decoder_eval(window_sec: int = 1800) -> dict:
             continue
         totals[cid] += 1
         slot = (d.get("time_ms") or 0) // 15000
-        key = (slot, canon)
+        band = d.get("band") or (dxcluster.freq_to_band(d.get("rf_khz") or 0) or "")
+        dec_bands[cid].add(band)
+        key = (slot, band, canon)
         rec = sig.get(key)
         if rec is None:
             call, _grid = parse_ft8_message(raw)
-            band = d.get("band") or (dxcluster.freq_to_band(d.get("rf_khz") or 0) or "")
             rec = {"who": {}, "call": call or "", "band": band, "msg": canon}
             sig[key] = rec
         w = rec["who"].get(cid)
@@ -1007,15 +1010,21 @@ def _decoder_eval(window_sec: int = 1800) -> dict:
                 w["snr"] = snr
             w["ap"] = w["ap"] or had_ap
             w["hash"] = w["hash"] or had_hash
-    clients = sorted(totals, key=lambda c: -totals[c])
+    clients = [c for c in sorted(totals, key=lambda c: -totals[c])
+               if _wsjtx_spotter_label(c) not in exclude]
     pairs = []
     for i in range(len(clients)):
         for j in range(i + 1, len(clients)):
             A, B = clients[i], clients[j]
+            shared = dec_bands[A] & dec_bands[B]
+            if not shared:
+                continue   # different bands — not comparable (e.g. 6m vs 17m)
             both = onlyA = onlyB = 0
             rawA = rawB = apA = apB = hashA = hashB = needA = needB = 0
             uniques = []
             for rec in sig.values():
+                if rec["band"] not in shared:
+                    continue
                 w = rec["who"]
                 ha, hb = A in w, B in w
                 if not (ha or hb):
@@ -1050,6 +1059,7 @@ def _decoder_eval(window_sec: int = 1800) -> dict:
             uniques.sort(key=lambda u: (not u["needed"], (u["snr"] if u["snr"] is not None else 99)))
             pairs.append({
                 "a": _wsjtx_spotter_label(A), "b": _wsjtx_spotter_label(B),
+                "bands": sorted(shared),
                 "both": both, "only_a": onlyA, "only_b": onlyB,
                 "agree_pct": round(100.0 * both / tot, 1) if tot else 0.0,
                 "raw_agree_pct": round(100.0 * both / raw_tot, 1) if raw_tot else 0.0,
@@ -1063,7 +1073,10 @@ def _decoder_eval(window_sec: int = 1800) -> dict:
         "window_sec": window_sec,
         "generated": time.strftime("%H:%M:%SZ", time.gmtime(now)),
         "signals": len(sig),
-        "decoders": [{"label": _wsjtx_spotter_label(c), "decodes": totals[c]} for c in clients],
+        "decoders": [{"label": _wsjtx_spotter_label(c), "decodes": totals[c],
+                      "bands": sorted(dec_bands[c]),
+                      "excluded": _wsjtx_spotter_label(c) in exclude}
+                     for c in sorted(totals, key=lambda c: -totals[c])],
         "pairs": pairs,
     }
 
@@ -8739,6 +8752,7 @@ _DECODER_EVAL_PAGE = """<!doctype html>
  <button data-w="3600">60 min</button>
  <span class="muted" id="gen"></span>
 </div>
+<div class="bar" id="decbar"></div>
 <div class="deck" id="deck"></div>
 <div class="note"><b>RAW agreement</b> is the honest number: it excludes AP-assisted decodes
 (the <code>aN</code> marker &mdash; those lean on your own call/QSO context, not raw sensitivity) and
@@ -8747,13 +8761,22 @@ hashed-call resolutions (<code>&lt;CALL&gt;</code> &mdash; per-decoder table sta
 DXCC-slot on that band &mdash; i.e. it would have <i>mattered</i>. For a fair <i>decoder</i> test, feed both
 the same audio; different audio measures receivers+antennas.</div>
 <script>
-let W=1800;
+let W=1800; let EX=new Set();
 function n(x){return x==null?'&ndash;':x}
 async function load(){
- let d; try{ d=await (await fetch('/api/decoder_eval?window='+W,{cache:'no-store'})).json(); }catch(e){ return; }
+ const qs='/api/decoder_eval?window='+W+(EX.size?'&exclude='+encodeURIComponent([...EX].join(',')):'');
+ let d; try{ d=await (await fetch(qs,{cache:'no-store'})).json(); }catch(e){ return; }
  document.getElementById('sub').textContent =
-   (d.decoders||[]).map(x=>x.label+' ('+x.decodes+')').join('   \\u00b7   ') + '   \\u2014   '+d.signals+' distinct signals';
+   (d.decoders||[]).map(x=>x.label+' ('+x.decodes+' \\u00b7 '+(x.bands||[]).join('/')+')').join('   |   ') + '   \\u2014   '+d.signals+' distinct signals';
  document.getElementById('gen').textContent = d.generated? 'updated '+d.generated : '';
+ const db=document.getElementById('decbar'); db.innerHTML='<span class="muted">compare:</span>';
+ for(const x of (d.decoders||[])){
+   const b=document.createElement('button');
+   b.textContent=x.label+' '+(x.bands||[]).join('/');
+   b.className=x.excluded?'':'on';
+   b.onclick=()=>{ if(EX.has(x.label))EX.delete(x.label); else EX.add(x.label); load(); };
+   db.appendChild(b);
+ }
  const deck=document.getElementById('deck'); deck.innerHTML='';
  if(!d.pairs || !d.pairs.length){ deck.innerHTML='<div class="card muted">Need two decoders feeding Grayline on the same band. Seeing '+(d.decoders||[]).length+' right now.</div>'; return; }
  for(const p of d.pairs){
@@ -8764,7 +8787,7 @@ async function load(){
    }
    if(!rows) rows='<tr><td colspan="4" class="muted">no raw uniques &mdash; the decoders fully agree on real decodes</td></tr>';
    el.innerHTML =
-     '<div class="pair">'+p.a+'  vs  '+p.b+'</div>'+
+     '<div class="pair">'+p.a+'  vs  '+p.b+(p.bands&&p.bands.length?'  <span class="muted" style="font-weight:400">'+p.bands.join(' / ')+'</span>':'')+'</div>'+
      '<div class="big raw">'+p.raw_agree_pct+'%<span class="muted" style="font-size:13px;font-weight:400"> raw agreement</span></div>'+
      '<div class="grid">'+
        '<span class="k">decoded by both</span><span class="v">'+p.both+'</span>'+
@@ -8889,12 +8912,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_DECODER_EVAL_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path.startswith("/api/decoder_eval"):
             from urllib.parse import urlparse, parse_qs
-            _w = (parse_qs(urlparse(self.path).query).get("window") or ["1800"])[0]
+            _q = parse_qs(urlparse(self.path).query)
+            _w = (_q.get("window") or ["1800"])[0]
             try:
                 _w = max(60, min(7200, int(_w)))
             except Exception:
                 _w = 1800
-            self._send(json.dumps(_decoder_eval(_w)).encode(), "application/json")
+            _ex = [x for x in (_q.get("exclude") or [""])[0].split(",") if x]
+            self._send(json.dumps(_decoder_eval(_w, _ex)).encode(), "application/json")
         elif self.path == "/dxpedition":
             self._send(_DXPEDITION_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/api/dxpedition":
