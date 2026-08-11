@@ -787,6 +787,12 @@ _recent_decodes_lock = threading.Lock()
 _recent_decodes: list = []            # dicts: ts, time_ms, snr, df, rf_khz, band, msg, client_id
 RECENT_DECODE_TTL = 360               # keep ~6 min of traffic
 RECENT_DECODE_MAX = 600               # hard cap on buffer length
+# Longer-retention decode log for the decoder A/B eval (/decoder-eval). Separate
+# from _recent_decodes (6-min live view) so the eval has real sample size.
+_eval_decodes_lock = threading.Lock()
+_eval_decodes: list = []
+EVAL_DECODE_TTL = 3600                 # keep ~1 hour for A/B comparison
+EVAL_DECODE_MAX = 8000
 _tx_latch: dict = {}                  # client_id -> ts until which we hold transmitting=True
 TX_LATCH_SEC = 13                     # FT8 TX is ~12.6s; WSJT-X flags 'transmitting' only briefly,
                                       # so latch it long enough for the 5s poll to reliably catch it
@@ -814,6 +820,12 @@ def _record_recent_decode(parsed: dict, rf_khz: float, band: str):
         while _recent_decodes and (_recent_decodes[0]["ts"] < cut
                                    or len(_recent_decodes) > RECENT_DECODE_MAX):
             _recent_decodes.pop(0)
+    with _eval_decodes_lock:
+        _eval_decodes.append(entry)
+        ecut = entry["ts"] - EVAL_DECODE_TTL
+        while _eval_decodes and (_eval_decodes[0]["ts"] < ecut
+                                 or len(_eval_decodes) > EVAL_DECODE_MAX):
+            _eval_decodes.pop(0)
 
 
 def _maybe_record_my_tx(parsed: dict, prev: dict | None, client_id: str):
@@ -913,6 +925,147 @@ def _station_thread(call: str, limit: int = 10) -> dict:
             "df": d["df"], "msg": d["msg"], "mine": bool(me and txr == me),
         })
     return {"call": call_u, "thread": thread, "state": state, "detail": detail}
+
+
+# ── Decoder / receiver A/B evaluation (/decoder-eval) ────────────────────────
+# Compare what different decoders (or the same decoder on different receivers)
+# pull from the SAME band, using Grayline's own decode stream — data instead of
+# folklore. Two confounders are normalized for MATCHING but retained for
+# SEGMENTING, because a naive "unique decode" count misreads them as sensitivity:
+#   - AP (a-priori) decodes carry a trailing 'aN' marker. AP pulls a decode below
+#     threshold using KNOWN calls (yours / who you're working) -> biased to your
+#     own QSO, NOT raw sensitivity. Stripped for matching; counted separately.
+#   - Hashed calls '<CALL>' resolve from each decoder's recent-call table and can
+#     differ or be wrong -> matched with the hash slot wildcarded, flagged apart.
+# Only the RAW bucket (no aN, no hash) answers "is one decoder actually deafer".
+_AP_MARK_RE = re.compile(r'^[aA]\d+$')
+_HASH_TOK_RE = re.compile(r'^<.*>$')
+
+def _canon_decode_msg(msg: str):
+    """(canonical_msg, had_ap, had_hash) for cross-decoder matching."""
+    toks = (msg or "").upper().split()
+    had_ap = False
+    while toks and _AP_MARK_RE.match(toks[-1]):
+        had_ap = True
+        toks.pop()
+    had_hash = False
+    out = []
+    for t in toks:
+        if _HASH_TOK_RE.match(t):
+            had_hash = True
+            out.append("<#>")
+        else:
+            out.append(t)
+    return " ".join(out), had_ap, had_hash
+
+def _eval_needed(call: str, band: str) -> bool:
+    """Best-effort: is this DX a NEW DXCC on this band (a needed slot)?"""
+    if not call or not _worked or not _cty:
+        return False
+    try:
+        e = _cty.lookup(call)
+        if not e or not e.dxcc:
+            return False
+        return _worked.entity_band_status(str(e.dxcc), e.entity or "", band) == "new"
+    except Exception:
+        return False
+
+def _decoder_eval(window_sec: int = 1800) -> dict:
+    """Pairwise A/B comparison of every decoder feeding Grayline, over the last
+    window_sec, from _eval_decodes. Segments uniques into raw / AP / hash and
+    flags needed (new DXCC-slot) raw catches."""
+    now = time.time()
+    cutoff = now - window_sec
+    with _eval_decodes_lock:
+        snap = [d for d in _eval_decodes if d.get("ts", 0) >= cutoff]
+    from collections import defaultdict
+    totals = defaultdict(int)
+    sig = {}
+    for d in snap:
+        cid = d.get("client_id") or "?"
+        raw = (d.get("msg") or "").strip()
+        if not raw:
+            continue
+        canon, had_ap, had_hash = _canon_decode_msg(raw)
+        if not canon:
+            continue
+        totals[cid] += 1
+        slot = (d.get("time_ms") or 0) // 15000
+        key = (slot, canon)
+        rec = sig.get(key)
+        if rec is None:
+            call, _grid = parse_ft8_message(raw)
+            band = d.get("band") or (dxcluster.freq_to_band(d.get("rf_khz") or 0) or "")
+            rec = {"who": {}, "call": call or "", "band": band, "msg": canon}
+            sig[key] = rec
+        w = rec["who"].get(cid)
+        snr = d.get("snr")
+        if w is None:
+            rec["who"][cid] = {"snr": snr, "ap": had_ap, "hash": had_hash}
+        else:
+            if snr is not None and (w["snr"] is None or snr > w["snr"]):
+                w["snr"] = snr
+            w["ap"] = w["ap"] or had_ap
+            w["hash"] = w["hash"] or had_hash
+    clients = sorted(totals, key=lambda c: -totals[c])
+    pairs = []
+    for i in range(len(clients)):
+        for j in range(i + 1, len(clients)):
+            A, B = clients[i], clients[j]
+            both = onlyA = onlyB = 0
+            rawA = rawB = apA = apB = hashA = hashB = needA = needB = 0
+            uniques = []
+            for rec in sig.values():
+                w = rec["who"]
+                ha, hb = A in w, B in w
+                if not (ha or hb):
+                    continue
+                if ha and hb:
+                    both += 1
+                    continue
+                side, cid = (A, "a") if ha else (B, "b")
+                f = w[side]
+                if f["ap"]:
+                    apA += 1 if ha else 0
+                    apB += 0 if ha else 1
+                elif f["hash"]:
+                    hashA += 1 if ha else 0
+                    hashB += 0 if ha else 1
+                else:
+                    nd = _eval_needed(rec["call"], rec["band"])
+                    if ha:
+                        rawA += 1
+                        needA += 1 if nd else 0
+                    else:
+                        rawB += 1
+                        needB += 1 if nd else 0
+                    uniques.append({"by": _wsjtx_spotter_label(side), "msg": rec["msg"],
+                                    "snr": f["snr"], "band": rec["band"], "needed": nd})
+                if ha:
+                    onlyA += 1
+                else:
+                    onlyB += 1
+            tot = both + onlyA + onlyB
+            raw_tot = both + rawA + rawB
+            uniques.sort(key=lambda u: (not u["needed"], (u["snr"] if u["snr"] is not None else 99)))
+            pairs.append({
+                "a": _wsjtx_spotter_label(A), "b": _wsjtx_spotter_label(B),
+                "both": both, "only_a": onlyA, "only_b": onlyB,
+                "agree_pct": round(100.0 * both / tot, 1) if tot else 0.0,
+                "raw_agree_pct": round(100.0 * both / raw_tot, 1) if raw_tot else 0.0,
+                "raw_only_a": rawA, "raw_only_b": rawB,
+                "ap_only_a": apA, "ap_only_b": apB,
+                "hash_only_a": hashA, "hash_only_b": hashB,
+                "need_only_a": needA, "need_only_b": needB,
+                "uniques": uniques[:50],
+            })
+    return {
+        "window_sec": window_sec,
+        "generated": time.strftime("%H:%M:%SZ", time.gmtime(now)),
+        "signals": len(sig),
+        "decoders": [{"label": _wsjtx_spotter_label(c), "decodes": totals[c]} for c in clients],
+        "pairs": pairs,
+    }
 
 
 # ── Clear-TX-frequency picker ───────────────────────────────────────────────
@@ -8554,6 +8707,87 @@ def _ffma_pending_detail() -> dict:
     return out
 
 
+_DECODER_EVAL_PAGE = """<!doctype html>
+<meta charset="utf-8">
+<title>Decoder Eval - Grayline</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+ body{background:#0b0f14;color:#c8d2dc;font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:16px}
+ h1{font-size:18px;margin:0 0 4px} code{color:#9fb3c8}
+ .sub{color:#7c8896;font-size:12px;margin-bottom:14px}
+ .bar{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
+ button{background:#1a2330;color:#c8d2dc;border:1px solid #2b3a4d;border-radius:6px;padding:5px 10px;cursor:pointer}
+ button.on{background:#204060;border-color:#3a6ea5;color:#fff}
+ .deck{display:flex;gap:14px;flex-wrap:wrap} .muted{color:#5c6875}
+ .card{background:#121821;border:1px solid #223047;border-radius:10px;padding:14px 16px;min-width:340px;flex:1;max-width:640px}
+ .pair{font-size:15px;font-weight:600;margin-bottom:6px}
+ .big{font-size:30px;font-weight:700} .raw{color:#4ade80}
+ .grid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:13px;margin:10px 0}
+ .grid .k{color:#8494a6} .grid .v{text-align:right;font-variant-numeric:tabular-nums}
+ table{width:100%;border-collapse:collapse;margin-top:8px;font-size:12px}
+ th,td{text-align:left;padding:3px 6px;border-bottom:1px solid #1c2836}
+ th{color:#7c8896;font-weight:500} td.snr{text-align:right;font-variant-numeric:tabular-nums}
+ .need{color:#fbbf24;font-weight:600} .by{color:#60a5fa}
+ .note{color:#7c8896;font-size:12px;margin-top:18px;max-width:760px}
+</style>
+<h1>&#x1F52C; Decoder / Receiver Eval</h1>
+<div class="sub" id="sub">loading...</div>
+<div class="bar">
+ <span class="muted">window:</span>
+ <button data-w="300">5 min</button>
+ <button data-w="1800" class="on">30 min</button>
+ <button data-w="3600">60 min</button>
+ <span class="muted" id="gen"></span>
+</div>
+<div class="deck" id="deck"></div>
+<div class="note"><b>RAW agreement</b> is the honest number: it excludes AP-assisted decodes
+(the <code>aN</code> marker &mdash; those lean on your own call/QSO context, not raw sensitivity) and
+hashed-call resolutions (<code>&lt;CALL&gt;</code> &mdash; per-decoder table state). Only RAW answers
+&ldquo;is one decoder actually deafer.&rdquo; <b class="need">NEEDED</b> = the unique catch was a new
+DXCC-slot on that band &mdash; i.e. it would have <i>mattered</i>. For a fair <i>decoder</i> test, feed both
+the same audio; different audio measures receivers+antennas.</div>
+<script>
+let W=1800;
+function n(x){return x==null?'&ndash;':x}
+async function load(){
+ let d; try{ d=await (await fetch('/api/decoder_eval?window='+W,{cache:'no-store'})).json(); }catch(e){ return; }
+ document.getElementById('sub').textContent =
+   (d.decoders||[]).map(x=>x.label+' ('+x.decodes+')').join('   \\u00b7   ') + '   \\u2014   '+d.signals+' distinct signals';
+ document.getElementById('gen').textContent = d.generated? 'updated '+d.generated : '';
+ const deck=document.getElementById('deck'); deck.innerHTML='';
+ if(!d.pairs || !d.pairs.length){ deck.innerHTML='<div class="card muted">Need two decoders feeding Grayline on the same band. Seeing '+(d.decoders||[]).length+' right now.</div>'; return; }
+ for(const p of d.pairs){
+   const el=document.createElement('div'); el.className='card';
+   let rows='';
+   for(const u of (p.uniques||[])){
+     rows += '<tr><td class="by">'+u.by+'</td><td>'+u.msg+(u.needed?' <span class="need">&#x25C6; NEEDED</span>':'')+'</td><td class="muted">'+n(u.band)+'</td><td class="snr">'+n(u.snr)+'</td></tr>';
+   }
+   if(!rows) rows='<tr><td colspan="4" class="muted">no raw uniques &mdash; the decoders fully agree on real decodes</td></tr>';
+   el.innerHTML =
+     '<div class="pair">'+p.a+'  vs  '+p.b+'</div>'+
+     '<div class="big raw">'+p.raw_agree_pct+'%<span class="muted" style="font-size:13px;font-weight:400"> raw agreement</span></div>'+
+     '<div class="grid">'+
+       '<span class="k">decoded by both</span><span class="v">'+p.both+'</span>'+
+       '<span class="k">raw-only '+p.a+' / '+p.b+'</span><span class="v">'+p.raw_only_a+' / '+p.raw_only_b+'</span>'+
+       '<span class="k">AP-only (aN, your QSOs)</span><span class="v muted">'+p.ap_only_a+' / '+p.ap_only_b+'</span>'+
+       '<span class="k">hash-only (&lt;&gt;)</span><span class="v muted">'+p.hash_only_a+' / '+p.hash_only_b+'</span>'+
+       '<span class="k need">NEEDED raw-only</span><span class="v need">'+p.need_only_a+' / '+p.need_only_b+'</span>'+
+       '<span class="k">naive agreement</span><span class="v muted">'+p.agree_pct+'%</span>'+
+     '</div>'+
+     '<table><tr><th>by</th><th>message</th><th>band</th><th>dB</th></tr>'+rows+'</table>';
+   deck.appendChild(el);
+ }
+}
+document.querySelectorAll('button[data-w]').forEach(b=>b.onclick=()=>{
+ W=+b.dataset.w;
+ document.querySelectorAll('button[data-w]').forEach(x=>x.classList.toggle('on',x===b));
+ load();
+});
+load(); setInterval(load, 20000);
+</script>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet access log
         return
@@ -8651,6 +8885,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_ROTOR_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/ffma_map":
             self._send(_FFMA_MAP_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path == "/decoder-eval":
+            self._send(_DECODER_EVAL_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path.startswith("/api/decoder_eval"):
+            from urllib.parse import urlparse, parse_qs
+            _w = (parse_qs(urlparse(self.path).query).get("window") or ["1800"])[0]
+            try:
+                _w = max(60, min(7200, int(_w)))
+            except Exception:
+                _w = 1800
+            self._send(json.dumps(_decoder_eval(_w)).encode(), "application/json")
         elif self.path == "/dxpedition":
             self._send(_DXPEDITION_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/api/dxpedition":
