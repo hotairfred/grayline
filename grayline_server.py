@@ -8734,6 +8734,12 @@ _DECODER_EVAL_PAGE = """<!doctype html>
  .deck{display:flex;gap:14px;flex-wrap:wrap} .muted{color:#5c6875}
  .card{background:#121821;border:1px solid #223047;border-radius:10px;padding:14px 16px;min-width:340px;flex:1;max-width:640px}
  .pair{font-size:15px;font-weight:600;margin-bottom:6px}
+ .score{font-size:26px;margin:4px 0 2px} .score b{font-variant-numeric:tabular-nums;color:#e6edf3}
+ .verdict{font-size:14px;line-height:1.45;margin:6px 0 6px}
+ .mini{font-size:11px;margin-bottom:10px}
+ .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;font-size:12px;line-height:1.7}
+ .cols>div{min-width:0;overflow-wrap:anywhere}
+ .colhd{font-weight:600;margin-bottom:4px}
  .big{font-size:30px;font-weight:700} .raw{color:#4ade80}
  .grid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:13px;margin:10px 0}
  .grid .k{color:#8494a6} .grid .v{text-align:right;font-variant-numeric:tabular-nums}
@@ -8781,23 +8787,33 @@ async function load(){
  if(!d.pairs || !d.pairs.length){ deck.innerHTML='<div class="card muted">Need two decoders feeding Grayline on the same band. Seeing '+(d.decoders||[]).length+' right now.</div>'; return; }
  for(const p of d.pairs){
    const el=document.createElement('div'); el.className='card';
-   let rows='';
-   for(const u of (p.uniques||[])){
-     rows += '<tr><td class="by">'+u.by+'</td><td>'+u.msg+(u.needed?' <span class="need">&#x25C6; NEEDED</span>':'')+'</td><td class="muted">'+n(u.band)+'</td><td class="snr">'+n(u.snr)+'</td></tr>';
+   const na=p.raw_only_a, nb=p.raw_only_b, net=na-nb;
+   const lead = net>0?p.a:(net<0?p.b:null);
+   const snrs=(p.uniques||[]).map(u=>u.snr).filter(s=>s!=null);
+   const lo=snrs.length?Math.max(...snrs):null, hi=snrs.length?Math.min(...snrs):null;
+   const needed=p.need_only_a+p.need_only_b;
+   let verdict, vcls='';
+   if(na===0&&nb===0){ verdict='Identical on real decodes \\u2014 interchangeable on this band.'; vcls='raw'; }
+   else {
+     let s = lead ? (lead+' ahead by '+Math.abs(net)+' raw decode'+(Math.abs(net)===1?'':'s')) : ('Dead even, '+na+'\\u2013'+nb);
+     if(hi!=null) s += ', all weak ('+lo+' to '+hi+' dB)';
+     s += '. '+(needed ? ('\\u26A0 '+needed+' NEEDED catch'+(needed===1?'':'es')+' unique \\u2014 a 2nd decoder earned its keep here.') : 'Zero of them needed \\u2014 the gap has not mattered yet.');
+     verdict=s; vcls=needed?'need':'';
    }
-   if(!rows) rows='<tr><td colspan="4" class="muted">no raw uniques &mdash; the decoders fully agree on real decodes</td></tr>';
+   function col(list,who){
+     let r='<div class="colhd by">'+who+' caught, other missed \\u25B8</div>';
+     if(!list.length) return r+'<div class="muted">\\u2013 nothing</div>';
+     for(const u of list) r+='<div><span style="display:inline-block;width:32px;color:#7fd6a0">'+n(u.snr)+'</span> '+u.msg+(u.needed?' <span class="need">\\u25C6 NEEDED</span>':'')+'</div>';
+     return r;
+   }
+   const ua=(p.uniques||[]).filter(u=>u.by===p.a);
+   const ub=(p.uniques||[]).filter(u=>u.by===p.b);
    el.innerHTML =
      '<div class="pair">'+p.a+'  vs  '+p.b+(p.bands&&p.bands.length?'  <span class="muted" style="font-weight:400">'+p.bands.join(' / ')+'</span>':'')+'</div>'+
-     '<div class="big raw">'+p.raw_agree_pct+'%<span class="muted" style="font-size:13px;font-weight:400"> raw agreement</span></div>'+
-     '<div class="grid">'+
-       '<span class="k">decoded by both</span><span class="v">'+p.both+'</span>'+
-       '<span class="k">raw-only '+p.a+' / '+p.b+'</span><span class="v">'+p.raw_only_a+' / '+p.raw_only_b+'</span>'+
-       '<span class="k">AP-only (aN, your QSOs)</span><span class="v muted">'+p.ap_only_a+' / '+p.ap_only_b+'</span>'+
-       '<span class="k">hash-only (&lt;&gt;)</span><span class="v muted">'+p.hash_only_a+' / '+p.hash_only_b+'</span>'+
-       '<span class="k need">NEEDED raw-only</span><span class="v need">'+p.need_only_a+' / '+p.need_only_b+'</span>'+
-       '<span class="k">naive agreement</span><span class="v muted">'+p.agree_pct+'%</span>'+
-     '</div>'+
-     '<table><tr><th>by</th><th>message</th><th>band</th><th>dB</th></tr>'+rows+'</table>';
+     '<div class="score"><b>'+na+'</b> \\u2014 <b>'+nb+'</b>  <span class="muted" style="font-size:12px">weak raw decodes ('+p.a+' \\u2013 '+p.b+')</span></div>'+
+     '<div class="verdict '+vcls+'">'+verdict+'</div>'+
+     '<div class="mini muted">needed unique '+p.need_only_a+'\\u2013'+p.need_only_b+'  \\u00b7  '+p.raw_agree_pct+'% raw agreement ('+p.both+' both)  \\u00b7  AP-only '+p.ap_only_a+'/'+p.ap_only_b+' (your QSOs)</div>'+
+     '<div class="cols"><div>'+col(ua,p.a)+'</div><div>'+col(ub,p.b)+'</div></div>';
    deck.appendChild(el);
  }
 }
