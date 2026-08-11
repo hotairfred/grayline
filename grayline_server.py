@@ -992,7 +992,11 @@ def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
         if not canon:
             continue
         totals[cid] += 1
-        slot = (d.get("time_ms") or 0) // 15000
+        # Round to the nearest 15 s FT8 slot, not floor — decoders report time_ms
+        # with sub-second jitter around the boundary, and floor() would bucket a
+        # boundary decode one slot off, manufacturing a false "unique". (FT8 15 s;
+        # FT4/other periods refined later — both sides are FT8 today.)
+        slot = round((d.get("time_ms") or 0) / 15000)
         band = d.get("band") or (dxcluster.freq_to_band(d.get("rf_khz") or 0) or "")
         dec_bands[cid].add(band)
         key = (slot, band, canon)
@@ -8790,14 +8794,16 @@ async function load(){
    const na=p.raw_only_a, nb=p.raw_only_b, net=na-nb;
    const lead = net>0?p.a:(net<0?p.b:null);
    const snrs=(p.uniques||[]).map(u=>u.snr).filter(s=>s!=null);
-   const lo=snrs.length?Math.max(...snrs):null, hi=snrs.length?Math.min(...snrs):null;
+   const strongest=snrs.length?Math.max(...snrs):null, weakest=snrs.length?Math.min(...snrs):null;
+   const nStrong=snrs.filter(s=>s>-8).length;
    const needed=p.need_only_a+p.need_only_b;
    let verdict, vcls='';
    if(na===0&&nb===0){ verdict='Identical on real decodes \\u2014 interchangeable on this band.'; vcls='raw'; }
    else {
      let s = lead ? (lead+' ahead by '+Math.abs(net)+' raw decode'+(Math.abs(net)===1?'':'s')) : ('Dead even, '+na+'\\u2013'+nb);
-     if(hi!=null) s += ', all weak ('+lo+' to '+hi+' dB)';
-     s += '. '+(needed ? ('\\u26A0 '+needed+' NEEDED catch'+(needed===1?'':'es')+' unique \\u2014 a 2nd decoder earned its keep here.') : 'Zero of them needed \\u2014 the gap has not mattered yet.');
+     if(strongest!=null) s += (strongest<=-12) ? (', all marginal ('+strongest+' to '+weakest+' dB)') : (', '+strongest+' to '+weakest+' dB');
+     s += '. '+(needed ? ('\\u26A0 '+needed+' NEEDED unique \\u2014 a 2nd decoder earned its keep here.') : 'Zero needed \\u2014 the gap has not mattered yet.');
+     if(nStrong) s += ' ('+nStrong+' stronger than \\u22128 dB \\u2014 likely slot-edge/crowding, not sensitivity.)';
      verdict=s; vcls=needed?'need':'';
    }
    function col(list,who){
