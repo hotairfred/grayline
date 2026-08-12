@@ -8760,6 +8760,7 @@ _DECODER_EVAL_PAGE = """<!doctype html>
  <button data-w="300">5 min</button>
  <button data-w="1800" class="on">30 min</button>
  <button data-w="3600">60 min</button>
+ <button id="rst" style="margin-left:10px">&#x21BA; reset data</button>
  <span class="muted" id="gen"></span>
 </div>
 <div class="bar" id="decbar"></div>
@@ -8828,6 +8829,10 @@ document.querySelectorAll('button[data-w]').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('button[data-w]').forEach(x=>x.classList.toggle('on',x===b));
  load();
 });
+document.getElementById('rst').onclick=async()=>{
+ try{ await fetch('/api/decoder_eval/reset',{method:'POST'}); }catch(e){}
+ load();
+};
 load(); setInterval(load, 20000);
 </script>
 """
@@ -9134,6 +9139,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"not found", "text/plain", 404)
 
     def do_POST(self):
+        if self.path == "/api/decoder_eval/reset":
+            with _eval_decodes_lock:
+                _eval_decodes.clear()
+            self._send(json.dumps({"ok": True}).encode(), "application/json")
+            return
         if self.path == "/api/tune":
             self._handle_tune()
             return
