@@ -1026,6 +1026,47 @@ def _canon_decode_msg(msg: str):
             out.append(t)
     return " ".join(out), had_ap, had_hash
 
+# ── False-decode screen ─────────────────────────────────────────────────────
+# Aggressive decoders (deep threshold + AP) occasionally emit LDPC garbage: a
+# hallucinated message that passes CRC but was never transmitted. Counting those
+# as "catches" rewards the noisier decoder and — worse — can flag a phantom as a
+# NEEDED slot. A cheap grammar screen kills the obvious ones ('CALL CALL 599 1895'
+# RTTY-shaped exchanges, non-message noise); corroboration (call seen in >1 slot)
+# handles the plausible-but-deep one-shots.
+_CALLSIGN_RE = re.compile(r'^(?:[A-Z0-9]{1,3}/)?[A-Z0-9]{0,2}[0-9][A-Z]{1,4}(?:/[A-Z0-9]{1,3})?$')
+_GRID4_RE = re.compile(r'^[A-R]{2}[0-9]{2}$')
+_REPORT_RE = re.compile(r'^R?[+-][0-9]{2}$')
+_FT8_TERM = {"RRR", "RR73", "73"}
+
+def _is_ft8_call(t: str) -> bool:
+    return (t.startswith("<") and t.endswith(">")) or bool(_CALLSIGN_RE.match(t))
+
+def _ft8_plausible(msg: str) -> bool:
+    """True if msg fits a standard FT8 grammar (CQ / exchange / terminator) with
+    well-formed callsigns — a cheap false-decode screen. Free-text/telemetry is
+    rare and conservatively treated as NOT plausible."""
+    t = (msg or "").upper().split()
+    while t and (_AP_MARK_RE.match(t[-1]) or t[-1] == "?"):
+        t.pop()
+    if not t:
+        return False
+    if t[0] == "CQ":
+        rest = t[1:]
+        if rest and rest[0] in _CQ_PREFIX_WORDS:
+            rest = rest[1:]
+        if not rest or not _is_ft8_call(rest[0]):
+            return False
+        if len(rest) == 1:
+            return True
+        return len(rest) == 2 and bool(_GRID4_RE.match(rest[1]))
+    if len(t) >= 2 and _is_ft8_call(t[0]) and _is_ft8_call(t[1]):
+        if len(t) == 2:
+            return True
+        if len(t) == 3:
+            x = t[2]
+            return bool(_GRID4_RE.match(x) or _REPORT_RE.match(x) or x in _FT8_TERM)
+    return False
+
 def _eval_needed(call: str, band: str) -> bool:
     """Best-effort: is this DX a NEW DXCC on this band (a needed slot)?"""
     if not call or not _worked or not _cty:
@@ -1050,6 +1091,7 @@ def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
     exclude = set(exclude or [])
     totals = defaultdict(int)
     dec_bands = defaultdict(set)
+    call_slots = defaultdict(set)   # call -> {slots seen in} (corroboration)
     sig = {}
     for d in snap:
         cid = d.get("client_id") or "?"
@@ -1073,6 +1115,8 @@ def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
             call, _grid = parse_ft8_message(raw)
             rec = {"who": {}, "call": call or "", "band": band, "msg": canon}
             sig[key] = rec
+        if rec["call"]:
+            call_slots[rec["call"].upper()].add(slot)
         w = rec["who"].get(cid)
         snr = d.get("snr")
         if w is None:
@@ -1093,6 +1137,7 @@ def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
                 continue   # different bands — not comparable (e.g. 6m vs 17m)
             both = onlyA = onlyB = 0
             rawA = rawB = apA = apB = hashA = hashB = needA = needB = 0
+            suspA = suspB = 0
             uniques = []
             for rec in sig.values():
                 if rec["band"] not in shared:
@@ -1113,22 +1158,39 @@ def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
                     hashA += 1 if ha else 0
                     hashB += 0 if ha else 1
                 else:
-                    nd = _eval_needed(rec["call"], rec["band"])
+                    # False-decode screen: a grammar-invalid message, or a deep
+                    # one-shot the rest of the band never corroborated, is likely
+                    # LDPC garbage — keep it out of the scoreboard, and NEVER let a
+                    # phantom set NEEDED (that would fire a false scream alert).
+                    call_u2 = (rec["call"] or "").upper()
+                    corrob = len(call_slots.get(call_u2, ())) >= 2
+                    snr_v = f["snr"]
+                    suspect = (not _ft8_plausible(rec["msg"])) or (
+                        snr_v is not None and snr_v <= -23 and not corrob)
+                    nd = (not suspect) and bool(_eval_needed(rec["call"], rec["band"]))
                     if ha:
-                        rawA += 1
-                        needA += 1 if nd else 0
+                        if suspect:
+                            suspA += 1
+                        else:
+                            rawA += 1
+                            needA += 1 if nd else 0
                     else:
-                        rawB += 1
-                        needB += 1 if nd else 0
+                        if suspect:
+                            suspB += 1
+                        else:
+                            rawB += 1
+                            needB += 1 if nd else 0
                     uniques.append({"by": _wsjtx_spotter_label(side), "msg": rec["msg"],
-                                    "snr": f["snr"], "band": rec["band"], "needed": nd})
+                                    "snr": snr_v, "band": rec["band"], "needed": nd,
+                                    "suspect": suspect})
                 if ha:
                     onlyA += 1
                 else:
                     onlyB += 1
             tot = both + onlyA + onlyB
             raw_tot = both + rawA + rawB
-            uniques.sort(key=lambda u: (not u["needed"], (u["snr"] if u["snr"] is not None else 99)))
+            uniques.sort(key=lambda u: (u.get("suspect", False), not u["needed"],
+                                        (u["snr"] if u["snr"] is not None else 99)))
             pairs.append({
                 "a": _wsjtx_spotter_label(A), "b": _wsjtx_spotter_label(B),
                 "bands": sorted(shared),
@@ -1139,6 +1201,7 @@ def _decoder_eval(window_sec: int = 1800, exclude=None) -> dict:
                 "ap_only_a": apA, "ap_only_b": apB,
                 "hash_only_a": hashA, "hash_only_b": hashB,
                 "need_only_a": needA, "need_only_b": needB,
+                "susp_only_a": suspA, "susp_only_b": suspB,
                 "uniques": uniques[:50],
             })
     return {
@@ -8854,6 +8917,7 @@ the same audio; different audio measures receivers+antennas.</div>
 <script>
 let W=1800; let EX=new Set();
 function n(x){return x==null?'&ndash;':x}
+function esc(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
 async function load(){
  const qs='/api/decoder_eval?window='+W+(EX.size?'&exclude='+encodeURIComponent([...EX].join(',')):'');
  let d; try{ d=await (await fetch(qs,{cache:'no-store'})).json(); }catch(e){ return; }
@@ -8890,7 +8954,12 @@ async function load(){
    function col(list,who){
      let r='<div class="colhd by">'+who+' caught, other missed \\u25B8</div>';
      if(!list.length) return r+'<div class="muted">\\u2013 nothing</div>';
-     for(const u of list) r+='<div><span style="display:inline-block;width:32px;color:#7fd6a0">'+n(u.snr)+'</span> '+u.msg+(u.needed?' <span class="need">\\u25C6 NEEDED</span>':'')+'</div>';
+     for(const u of list){
+       const st = u.suspect ? 'opacity:0.55' : '';
+       const tag = u.suspect ? ' <span style="color:#c98a3a">\\u26A0 likely false</span>'
+                             : (u.needed ? ' <span class="need">\\u25C6 NEEDED</span>' : '');
+       r+='<div style="'+st+'"><span style="display:inline-block;width:32px;color:#7fd6a0">'+n(u.snr)+'</span> '+esc(u.msg)+tag+'</div>';
+     }
      return r;
    }
    const ua=(p.uniques||[]).filter(u=>u.by===p.a);
@@ -8899,7 +8968,7 @@ async function load(){
      '<div class="pair">'+p.a+'  vs  '+p.b+(p.bands&&p.bands.length?'  <span class="muted" style="font-weight:400">'+p.bands.join(' / ')+'</span>':'')+'</div>'+
      '<div class="score"><b>'+na+'</b> \\u2014 <b>'+nb+'</b>  <span class="muted" style="font-size:12px">weak raw decodes ('+p.a+' \\u2013 '+p.b+')</span></div>'+
      '<div class="verdict '+vcls+'">'+verdict+'</div>'+
-     '<div class="mini muted">needed unique '+p.need_only_a+'\\u2013'+p.need_only_b+'  \\u00b7  '+p.raw_agree_pct+'% raw agreement ('+p.both+' both)  \\u00b7  AP-only '+p.ap_only_a+'/'+p.ap_only_b+' (your QSOs)</div>'+
+     '<div class="mini muted">needed unique '+p.need_only_a+'\\u2013'+p.need_only_b+'  \\u00b7  suspect(false) '+(p.susp_only_a||0)+'\\u2013'+(p.susp_only_b||0)+'  \\u00b7  '+p.raw_agree_pct+'% raw agreement ('+p.both+' both)  \\u00b7  AP-only '+p.ap_only_a+'/'+p.ap_only_b+'</div>'+
      '<div class="cols"><div>'+col(ua,p.a)+'</div><div>'+col(ub,p.b)+'</div></div>';
    deck.appendChild(el);
  }
