@@ -793,6 +793,189 @@ _eval_decodes_lock = threading.Lock()
 _eval_decodes: list = []
 EVAL_DECODE_TTL = 3600                 # keep ~1 hour for A/B comparison
 EVAL_DECODE_MAX = 8000
+
+# ── Decoder-comparison RUN controller (durable + integrity-monitored) ────────
+# A comparison is a DEFINED EXPERIMENT: the operator picks which decoders (all on
+# the same audio/band) to log, presses start, and every decode from them is
+# persisted to SQLite tagged with the run. A watchdog marks any span where a
+# participant changed band or went silent as INVALID so it can't skew later
+# analysis. No live scoreboard — capture clean data first, analyze later.
+import sqlite3
+import queue as _pyqueue
+
+_EVAL_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decoder_eval.db")
+_eval_run_lock = threading.Lock()
+_eval_run = None                       # active run dict, or None
+_eval_write_q = _pyqueue.Queue()
+_eval_writer_started = False
+EVAL_HEALTH_TTL = 60                    # no Status in this many sec => participant "silent"
+
+def _eval_db_conn():
+    c = sqlite3.connect(_EVAL_DB_PATH, check_same_thread=False)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""CREATE TABLE IF NOT EXISTS runs(
+        run_id INTEGER PRIMARY KEY AUTOINCREMENT, started REAL, stopped REAL,
+        band TEXT, participants TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS decodes(
+        run_id INTEGER, ts REAL, time_ms INTEGER, slot INTEGER, decoder TEXT,
+        band TEXT, freq_khz REAL, msg TEXT, snr INTEGER, dt REAL, df INTEGER,
+        valid INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS events(
+        run_id INTEGER, ts REAL, participant TEXT, event TEXT)""")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_dec_run ON decodes(run_id)")
+    c.commit()
+    return c
+
+def _eval_participant_band(label):
+    """Current band of the (live) decoder with this label, or None if silent."""
+    now = time.time()
+    with _wsjtx_state_lock:
+        for cid, st in _wsjtx_state.items():
+            if _wsjtx_spotter_label(cid) != label:
+                continue
+            if now - st.get("ts", 0) >= EVAL_HEALTH_TTL:
+                return None
+            dial = st.get("dial_freq_hz", 0)
+            return dxcluster.freq_to_band(dial / 1000.0) if dial else None
+    return None
+
+def _eval_live_decoders():
+    """[{label, band, alive}] for every decoder heard recently (from _wsjtx_state)."""
+    now = time.time()
+    out = {}
+    with _wsjtx_state_lock:
+        for cid, st in _wsjtx_state.items():
+            lbl = _wsjtx_spotter_label(cid)
+            alive = now - st.get("ts", 0) < EVAL_HEALTH_TTL
+            dial = st.get("dial_freq_hz", 0)
+            band = dxcluster.freq_to_band(dial / 1000.0) if dial else ""
+            if lbl not in out or alive:
+                out[lbl] = {"label": lbl, "band": band or "", "alive": alive}
+    return sorted(out.values(), key=lambda x: x["label"])
+
+def _eval_integrity_check(conn):
+    with _eval_run_lock:
+        run = _eval_run
+        if not run:
+            return
+        rid, band = run["id"], run["band"]
+        prev = dict(run["health"])
+        newh = {}
+        for p in run["participants"]:
+            pb = _eval_participant_band(p)
+            newh[p] = "silent" if pb is None else ("offband" if pb != band else "ok")
+        run["health"] = newh
+        run["healthy"] = all(v == "ok" for v in newh.values())
+        evs = []
+        for p in run["participants"]:
+            if newh[p] != prev.get(p, "ok"):
+                evs.append((rid, time.time(), p, newh[p]))
+                run["issues"].append({"ts": time.time(), "participant": p, "state": newh[p]})
+    if evs:
+        try:
+            conn.executemany("INSERT INTO events(run_id,ts,participant,event) VALUES(?,?,?,?)", evs)
+            conn.commit()
+        except Exception as e:
+            log.warning("eval events: %s", e)
+
+def _eval_writer_loop():
+    try:
+        conn = _eval_db_conn()
+    except Exception as e:
+        log.warning("eval db open failed: %s", e); return
+    last_health = 0.0
+    while True:
+        rows = []
+        try:
+            rows.append(_eval_write_q.get(timeout=2.0))
+            while True:
+                rows.append(_eval_write_q.get_nowait())
+        except _pyqueue.Empty:
+            pass
+        if rows:
+            try:
+                conn.executemany(
+                    "INSERT INTO decodes(run_id,ts,time_ms,slot,decoder,band,freq_khz,"
+                    "msg,snr,dt,df,valid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                conn.commit()
+            except Exception as e:
+                log.warning("eval writer: %s", e)
+        if time.time() - last_health >= 5:
+            last_health = time.time()
+            _eval_integrity_check(conn)
+
+def _eval_ensure_writer():
+    global _eval_writer_started
+    if not _eval_writer_started:
+        _eval_writer_started = True
+        threading.Thread(target=_eval_writer_loop, daemon=True, name="eval-writer").start()
+
+def _eval_run_start(labels):
+    global _eval_run
+    labels = [l for l in (labels or []) if l]
+    if len(labels) < 2:
+        return {"ok": False, "error": "select at least two decoders"}
+    bands = {l: _eval_participant_band(l) for l in labels}
+    band_set = set(b for b in bands.values() if b)
+    if len([b for b in bands.values() if b]) < 2:
+        return {"ok": False, "error": "at least two selected decoders must be live"}
+    if len(band_set) != 1:
+        return {"ok": False, "error": "selected decoders are on different bands"}
+    band = band_set.pop()
+    _eval_ensure_writer()
+    try:
+        conn = _eval_db_conn()
+        cur = conn.execute("INSERT INTO runs(started,stopped,band,participants) VALUES(?,?,?,?)",
+                           (time.time(), None, band, json.dumps(labels)))
+        conn.commit(); rid = cur.lastrowid; conn.close()
+    except Exception as e:
+        return {"ok": False, "error": f"db: {e}"}
+    with _eval_run_lock:
+        _eval_run = {"id": rid, "started": time.time(), "band": band, "participants": labels,
+                     "health": {l: "ok" for l in labels}, "healthy": True, "issues": [],
+                     "counts": {l: 0 for l in labels}, "logged": 0}
+    return {"ok": True, "run_id": rid, "band": band}
+
+def _eval_run_stop():
+    global _eval_run
+    with _eval_run_lock:
+        run = _eval_run
+        _eval_run = None
+    if not run:
+        return {"ok": False, "error": "no active run"}
+    try:
+        conn = _eval_db_conn()
+        conn.execute("UPDATE runs SET stopped=? WHERE run_id=?", (time.time(), run["id"]))
+        conn.commit(); conn.close()
+    except Exception as e:
+        log.warning("eval stop: %s", e)
+    return {"ok": True, "run_id": run["id"], "logged": run["logged"]}
+
+def _eval_run_status():
+    decs = _eval_live_decoders()
+    with _eval_run_lock:
+        run = _eval_run
+        r = None if not run else {
+            "id": run["id"], "started": run["started"], "band": run["band"],
+            "participants": run["participants"], "health": dict(run["health"]),
+            "healthy": run["healthy"], "logged": run["logged"],
+            "counts": dict(run["counts"]), "issues": run["issues"][-25:]}
+    return {"decoders": decs, "run": r, "db": os.path.basename(_EVAL_DB_PATH)}
+
+def _eval_run_log(label, band, entry):
+    """Decode hook: if a run is active and this decoder is a participant, enqueue
+    the decode for durable logging (valid = whether the run is currently healthy)."""
+    with _eval_run_lock:
+        run = _eval_run
+        if not run or label not in run["participants"]:
+            return
+        rid = run["id"]; valid = 1 if run["healthy"] else 0
+        run["counts"][label] = run["counts"].get(label, 0) + 1
+        run["logged"] += 1
+    tms = entry.get("time_ms") or 0
+    _eval_write_q.put((rid, entry.get("ts") or time.time(), tms, round(tms / 15000),
+                       label, band, entry.get("rf_khz"), entry.get("msg", ""),
+                       entry.get("snr"), entry.get("dt", 0.0), entry.get("df", 0), valid))
 _tx_latch: dict = {}                  # client_id -> ts until which we hold transmitting=True
 TX_LATCH_SEC = 13                     # FT8 TX is ~12.6s; WSJT-X flags 'transmitting' only briefly,
                                       # so latch it long enough for the 5s poll to reliably catch it
@@ -826,6 +1009,9 @@ def _record_recent_decode(parsed: dict, rf_khz: float, band: str):
         while _eval_decodes and (_eval_decodes[0]["ts"] < ecut
                                  or len(_eval_decodes) > EVAL_DECODE_MAX):
             _eval_decodes.pop(0)
+    # Durable comparison-run logging (only when a run is active — cheap fast-path skip).
+    if _eval_run is not None:
+        _eval_run_log(_wsjtx_spotter_label(entry.get("client_id") or ""), band, entry)
 
 
 def _maybe_record_my_tx(parsed: dict, prev: dict | None, client_id: str):
@@ -8869,120 +9055,93 @@ def _ffma_pending_detail() -> dict:
 
 _DECODER_EVAL_PAGE = """<!doctype html>
 <meta charset="utf-8">
-<title>Decoder Eval - Grayline</title>
+<title>Decoder Comparison - Grayline</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
- body{background:#0b0f14;color:#c8d2dc;font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:16px}
+ body{background:#0b0f14;color:#c8d2dc;font:14px/1.55 -apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:18px}
  h1{font-size:18px;margin:0 0 4px} code{color:#9fb3c8}
- .sub{color:#7c8896;font-size:12px;margin-bottom:14px}
- .bar{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
- button{background:#1a2330;color:#c8d2dc;border:1px solid #2b3a4d;border-radius:6px;padding:5px 10px;cursor:pointer}
- button.on{background:#204060;border-color:#3a6ea5;color:#fff}
- .deck{display:flex;gap:14px;flex-wrap:wrap} .muted{color:#5c6875}
- .card{background:#121821;border:1px solid #223047;border-radius:10px;padding:14px 16px;min-width:340px;flex:1;max-width:640px}
- .pair{font-size:15px;font-weight:600;margin-bottom:6px}
- .score{font-size:26px;margin:4px 0 2px} .score b{font-variant-numeric:tabular-nums;color:#e6edf3}
- .verdict{font-size:14px;line-height:1.45;margin:6px 0 6px}
- .mini{font-size:11px;margin-bottom:10px}
- .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;font-size:12px;line-height:1.7}
- .cols>div{min-width:0;overflow-wrap:anywhere}
- .colhd{font-weight:600;margin-bottom:4px}
- .big{font-size:30px;font-weight:700} .raw{color:#4ade80}
- .grid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:13px;margin:10px 0}
- .grid .k{color:#8494a6} .grid .v{text-align:right;font-variant-numeric:tabular-nums}
- table{width:100%;border-collapse:collapse;margin-top:8px;font-size:12px}
- th,td{text-align:left;padding:3px 6px;border-bottom:1px solid #1c2836}
- th{color:#7c8896;font-weight:500} td.snr{text-align:right;font-variant-numeric:tabular-nums}
- .need{color:#fbbf24;font-weight:600} .by{color:#60a5fa}
- .note{color:#7c8896;font-size:12px;margin-top:18px;max-width:760px}
+ .sub{color:#7c8896;font-size:12px;margin-bottom:16px}
+ button{background:#1a2330;color:#c8d2dc;border:1px solid #2b3a4d;border-radius:6px;padding:7px 14px;cursor:pointer;font-size:14px}
+ button.go{background:#1d5c34;border-color:#2f8a4e;color:#eafff0}
+ button.stop{background:#5c1d1d;border-color:#8a2f2f;color:#ffeaea}
+ button:disabled{opacity:0.4;cursor:not-allowed}
+ .card{background:#121821;border:1px solid #223047;border-radius:10px;padding:16px 18px;max-width:660px;margin-bottom:14px}
+ .dec{display:flex;align-items:center;justify-content:space-between;padding:7px 4px;border-bottom:1px solid #1a2431}
+ .dec:last-child{border-bottom:0}
+ .dec .band{color:#7fd6a0;font-variant-numeric:tabular-nums}
+ .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:2px}
+ .dot.ok{background:#4ade80} .dot.dead{background:#8a5c5c}
+ .dot.silent{background:#e0a35a} .dot.offband{background:#e0a35a}
+ .muted{color:#5c6875} .big{font-size:24px;font-weight:700}
+ .row{display:flex;justify-content:space-between;padding:3px 0;font-size:13px}
+ .issue{color:#e0a35a;font-size:12px;padding:2px 0}
+ label{cursor:pointer}
 </style>
-<h1>&#x1F52C; Decoder / Receiver Eval</h1>
-<div class="sub" id="sub">loading...</div>
-<div class="bar">
- <span class="muted">window:</span>
- <button data-w="300">5 min</button>
- <button data-w="1800" class="on">30 min</button>
- <button data-w="3600">60 min</button>
- <button id="rst" style="margin-left:10px">&#x21BA; reset data</button>
- <span class="muted" id="gen"></span>
-</div>
-<div class="bar" id="decbar"></div>
-<div class="deck" id="deck"></div>
-<div class="note"><b>RAW agreement</b> is the honest number: it excludes AP-assisted decodes
-(the <code>aN</code> marker &mdash; those lean on your own call/QSO context, not raw sensitivity) and
-hashed-call resolutions (<code>&lt;CALL&gt;</code> &mdash; per-decoder table state). Only RAW answers
-&ldquo;is one decoder actually deafer.&rdquo; <b class="need">NEEDED</b> = the unique catch was a new
-DXCC-slot on that band &mdash; i.e. it would have <i>mattered</i>. For a fair <i>decoder</i> test, feed both
-the same audio; different audio measures receivers+antennas.</div>
+<h1>&#x1F52C; Decoder Comparison &mdash; run controller</h1>
+<div class="sub" id="sub">loading&hellip;</div>
+<div id="panel"></div>
 <script>
-let W=1800; let EX=new Set();
-function n(x){return x==null?'&ndash;':x}
-function esc(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
-async function load(){
- const qs='/api/decoder_eval?window='+W+(EX.size?'&exclude='+encodeURIComponent([...EX].join(',')):'');
- let d; try{ d=await (await fetch(qs,{cache:'no-store'})).json(); }catch(e){ return; }
- document.getElementById('sub').textContent =
-   (d.decoders||[]).map(x=>x.label+' ('+x.decodes+' \\u00b7 '+(x.bands||[]).join('/')+')').join('   |   ') + '   \\u2014   '+d.signals+' distinct signals';
- document.getElementById('gen').textContent = d.generated? 'updated '+d.generated : '';
- const db=document.getElementById('decbar'); db.innerHTML='<span class="muted">compare:</span>';
- for(const x of (d.decoders||[])){
-   const b=document.createElement('button');
-   b.textContent=x.label+' '+(x.bands||[]).join('/');
-   b.className=x.excluded?'':'on';
-   b.onclick=()=>{ if(EX.has(x.label))EX.delete(x.label); else EX.add(x.label); load(); };
-   db.appendChild(b);
- }
- const deck=document.getElementById('deck'); deck.innerHTML='';
- if(!d.pairs || !d.pairs.length){ deck.innerHTML='<div class="card muted">Need two decoders feeding Grayline on the same band. Seeing '+(d.decoders||[]).length+' right now.</div>'; return; }
- for(const p of d.pairs){
-   const el=document.createElement('div'); el.className='card';
-   const na=p.raw_only_a, nb=p.raw_only_b, net=na-nb;
-   const lead = net>0?p.a:(net<0?p.b:null);
-   const snrs=(p.uniques||[]).map(u=>u.snr).filter(s=>s!=null);
-   const strongest=snrs.length?Math.max(...snrs):null, weakest=snrs.length?Math.min(...snrs):null;
-   const nStrong=snrs.filter(s=>s>-8).length;
-   const needed=p.need_only_a+p.need_only_b;
-   let verdict, vcls='';
-   if(na===0&&nb===0){ verdict='Identical on real decodes \\u2014 interchangeable on this band.'; vcls='raw'; }
-   else {
-     let s = lead ? (lead+' ahead by '+Math.abs(net)+' raw decode'+(Math.abs(net)===1?'':'s')) : ('Dead even, '+na+'\\u2013'+nb);
-     if(strongest!=null) s += (strongest<=-12) ? (', all marginal ('+strongest+' to '+weakest+' dB)') : (', '+strongest+' to '+weakest+' dB');
-     s += '. '+(needed ? ('\\u26A0 '+needed+' NEEDED unique \\u2014 a 2nd decoder earned its keep here.') : 'Zero needed \\u2014 the gap has not mattered yet.');
-     if(nStrong) s += ' ('+nStrong+' stronger than \\u22128 dB \\u2014 likely slot-edge/crowding, not sensitivity.)';
-     verdict=s; vcls=needed?'need':'';
-   }
-   function col(list,who){
-     let r='<div class="colhd by">'+who+' caught, other missed \\u25B8</div>';
-     if(!list.length) return r+'<div class="muted">\\u2013 nothing</div>';
-     for(const u of list){
-       const st = u.suspect ? 'opacity:0.55' : '';
-       const tag = u.suspect ? ' <span style="color:#c98a3a">\\u26A0 likely false</span>'
-                             : (u.needed ? ' <span class="need">\\u25C6 NEEDED</span>' : '');
-       r+='<div style="'+st+'"><span style="display:inline-block;width:32px;color:#7fd6a0">'+n(u.snr)+'</span> '+esc(u.msg)+tag+'</div>';
-     }
-     return r;
-   }
-   const ua=(p.uniques||[]).filter(u=>u.by===p.a);
-   const ub=(p.uniques||[]).filter(u=>u.by===p.b);
-   el.innerHTML =
-     '<div class="pair">'+p.a+'  vs  '+p.b+(p.bands&&p.bands.length?'  <span class="muted" style="font-weight:400">'+p.bands.join(' / ')+'</span>':'')+'</div>'+
-     '<div class="score"><b>'+na+'</b> \\u2014 <b>'+nb+'</b>  <span class="muted" style="font-size:12px">weak raw decodes ('+p.a+' \\u2013 '+p.b+')</span></div>'+
-     '<div class="verdict '+vcls+'">'+verdict+'</div>'+
-     '<div class="mini muted">needed unique '+p.need_only_a+'\\u2013'+p.need_only_b+'  \\u00b7  suspect(false) '+(p.susp_only_a||0)+'\\u2013'+(p.susp_only_b||0)+'  \\u00b7  '+p.raw_agree_pct+'% raw agreement ('+p.both+' both)  \\u00b7  AP-only '+p.ap_only_a+'/'+p.ap_only_b+'</div>'+
-     '<div class="cols"><div>'+col(ua,p.a)+'</div><div>'+col(ub,p.b)+'</div></div>';
-   deck.appendChild(el);
- }
+let SEL=new Set(); let RUN=null;
+function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function dur(s){s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+'h ':'')+((m||h)?m+'m ':'')+x+'s';}
+async function api(path,body){const o={cache:'no-store'};if(body){o.method='POST';o.headers={'Content-Type':'application/json'};o.body=JSON.stringify(body);}return (await fetch(path,o)).json();}
+function renderRun(run,db){
+  RUN=run;
+  let plist='';
+  for(const p of run.participants){
+    const h=run.health[p]||'ok';
+    const lab={ok:'on band, live',silent:'SILENT / died',offband:'CHANGED BAND'}[h]||h;
+    plist+='<div class="row"><span><span class="dot '+h+'"></span> '+esc(p)+' <span class="muted">&mdash; '+lab+'</span></span><span class="muted">'+(run.counts[p]||0)+' logged</span></div>';
+  }
+  let iss='';
+  for(const i of (run.issues||[]).slice().reverse()){
+    const t=new Date(i.ts*1000).toISOString().substr(11,8);
+    iss+='<div class="issue">&#9888; '+t+'Z &mdash; '+esc(i.participant)+' &rarr; '+i.state+'</div>';
+  }
+  return '<div class="card">'+
+    '<div class="big" style="color:'+(run.healthy?'#4ade80':'#e0a35a')+'">'+(run.healthy?'&#9679; healthy':'&#9888; compromised')+'</div>'+
+    '<div class="muted" style="margin:2px 0 12px">run #'+run.id+' &middot; '+esc(run.band)+' &middot; elapsed <span id="el"></span> &middot; '+run.logged+' decodes &rarr; <code>'+esc(db)+'</code></div>'+
+    plist+
+    (iss?'<div style="margin-top:10px;border-top:1px solid #223047;padding-top:8px"><div class="muted" style="font-size:11px;margin-bottom:3px">INTEGRITY EVENTS &mdash; these spans are flagged invalid</div>'+iss+'</div>':'')+
+    '<div style="margin-top:14px"><button class="stop" id="btnstop">&#9632; Stop run</button></div>'+
+    '</div>'+
+    '<div class="card muted" style="font-size:12px">Every decode from these participants is logged to <code>'+esc(db)+'</code>. Analysis (precision/recall, SNR calibration) runs later on this logged data, by design &mdash; not shown live. Keep them on the SAME audio/band; if one changes band or goes silent it is flagged and that span will not count.</div>';
 }
-document.querySelectorAll('button[data-w]').forEach(b=>b.onclick=()=>{
- W=+b.dataset.w;
- document.querySelectorAll('button[data-w]').forEach(x=>x.classList.toggle('on',x===b));
- load();
-});
-document.getElementById('rst').onclick=async()=>{
- try{ await fetch('/api/decoder_eval/reset',{method:'POST'}); }catch(e){}
- load();
-};
-load(); setInterval(load, 20000);
+function renderSelect(decs){
+  RUN=null;
+  let list='';
+  for(const x of decs){
+    list+='<div class="dec"><label><input type="checkbox" data-label="'+esc(x.label)+'" '+(SEL.has(x.label)?'checked':'')+' '+(x.alive?'':'disabled')+'> <span class="dot '+(x.alive?'ok':'dead')+'"></span> <b>'+esc(x.label)+'</b></label><span class="band">'+esc(x.band||'?')+(x.alive?'':' <span class="muted" style="font-size:11px">silent</span>')+'</span></div>';
+  }
+  if(!decs.length) list='<div class="muted">No decoders heard yet. Point WSJT-X / MSHV / JTDX UDP at this box on the same DAX channel.</div>';
+  const chosen=decs.filter(x=>SEL.has(x.label)&&x.alive);
+  const bands=new Set(chosen.map(x=>x.band));
+  const ok=chosen.length>=2 && bands.size===1;
+  let warn='';
+  if(chosen.length>=2 && bands.size>1) warn='<div class="issue">&#9888; selected decoders are on different bands ('+[...bands].join(', ')+') &mdash; they must share one band (same audio).</div>';
+  return '<div class="card">'+list+warn+
+    '<div style="margin-top:14px"><button class="go" id="btnstart" '+(ok?'':'disabled')+'>&#9654; Log these for comparison</button>'+
+    (chosen.length?'<span class="muted" style="margin-left:10px">'+chosen.length+' selected'+(ok?' on '+[...bands][0]:'')+'</span>':'')+'</div></div>'+
+    '<div class="card muted" style="font-size:12px">Pick the decoders to compare &mdash; they must be on the <b>same audio stream / band</b>. Stand up JTDX on the same DAX and it appears here. Start logs every decode from them to disk; a watchdog flags any moment a participant wanders off-band or dies so it can&rsquo;t skew the result. Analysis comes later.</div>';
+}
+async function load(){
+  let d; try{ d=await api('/api/decoder_eval'); }catch(e){ return; }
+  const run=d.run, decs=d.decoders||[];
+  document.getElementById('sub').textContent = run
+    ? ('LOGGING run #'+run.id+' on '+run.band+' &mdash; '+run.participants.length+' decoders').replace('&mdash;','—')
+    : (decs.length+' decoder(s) heard — select 2+ on the same band to start');
+  const P=document.getElementById('panel');
+  P.innerHTML = run ? renderRun(run,d.db) : renderSelect(decs);
+  P.querySelectorAll('input[data-label]').forEach(cb=>cb.onchange=()=>{
+    const l=cb.getAttribute('data-label'); if(cb.checked)SEL.add(l); else SEL.delete(l); load();
+  });
+  const bs=document.getElementById('btnstart'); if(bs) bs.onclick=start;
+  const bp=document.getElementById('btnstop'); if(bp) bp.onclick=stop;
+}
+async function start(){ const r=await api('/api/decoder_eval/run/start',{participants:[...SEL]}); if(!r.ok)alert(r.error||'start failed'); load(); }
+async function stop(){ if(!confirm('Stop the comparison run? Data is kept.'))return; await api('/api/decoder_eval/run/stop',{}); load(); }
+setInterval(()=>{ const el=document.getElementById('el'); if(el&&RUN) el.textContent=dur(Date.now()/1000-RUN.started); },1000);
+load(); setInterval(load,5000);
 </script>
 """
 
@@ -9087,15 +9246,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/decoder-eval":
             self._send(_DECODER_EVAL_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path.startswith("/api/decoder_eval"):
-            from urllib.parse import urlparse, parse_qs
-            _q = parse_qs(urlparse(self.path).query)
-            _w = (_q.get("window") or ["1800"])[0]
-            try:
-                _w = max(60, min(7200, int(_w)))
-            except Exception:
-                _w = 1800
-            _ex = [x for x in (_q.get("exclude") or [""])[0].split(",") if x]
-            self._send(json.dumps(_decoder_eval(_w, _ex)).encode(), "application/json")
+            self._send(json.dumps(_eval_run_status()).encode(), "application/json")
         elif self.path == "/dxpedition":
             self._send(_DXPEDITION_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/api/dxpedition":
@@ -9288,6 +9439,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"not found", "text/plain", 404)
 
     def do_POST(self):
+        if self.path == "/api/decoder_eval/run/start":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = {}
+            if 0 < length <= 4096:
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except Exception:
+                    body = {}
+            res = _eval_run_start(body.get("participants") or [])
+            self._send(json.dumps(res).encode(), "application/json", 200 if res.get("ok") else 400)
+            return
+        if self.path == "/api/decoder_eval/run/stop":
+            res = _eval_run_stop()
+            self._send(json.dumps(res).encode(), "application/json", 200 if res.get("ok") else 400)
+            return
         if self.path == "/api/decoder_eval/reset":
             with _eval_decodes_lock:
                 _eval_decodes.clear()
