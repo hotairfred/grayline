@@ -902,29 +902,94 @@ def _station_thread(call: str, limit: int = 10) -> dict:
     involved.sort(key=lambda d: (d["time_ms"], d["ts"]))
     state, detail = _infer_qso_state(call_u, involved)
     me = (CALLSIGN or "").upper()
+    now = time.time()
+
+    # Operating instance for THIS station: the decoder we're actively working it
+    # on (its Status dx_call == target), else the most-recently-transmitting one.
+    op_cid = None
+    with _wsjtx_state_lock:
+        for cid, st in _wsjtx_state.items():
+            if now - st.get("ts", 0) < WSJTX_STATE_TTL_SEC and (st.get("dx_call") or "").upper() == call_u:
+                op_cid = cid
+                break
+    if op_cid is None and _tx_latch:
+        cid, exp = max(_tx_latch.items(), key=lambda kv: kv[1])
+        if exp > now - 120:
+            op_cid = cid
+    op_label = _wsjtx_spotter_label(op_cid) if op_cid else None
+
+    # Same-band decoder roster (who's live on a band right now), for the "missed"
+    # set — a decoder on another band didn't "miss" a decode it can't hear.
+    _roster_cache = {}
+    def _roster(band):
+        if band in _roster_cache:
+            return _roster_cache[band]
+        r = set()
+        with _wsjtx_state_lock:
+            for cid, st in _wsjtx_state.items():
+                if now - st.get("ts", 0) >= WSJTX_STATE_TTL_SEC:
+                    continue
+                dial = st.get("dial_freq_hz", 0)
+                if dial and dxcluster.freq_to_band(dial / 1000.0) == band:
+                    r.add(_wsjtx_spotter_label(cid))
+        _roster_cache[band] = r
+        return r
+
+    # Merge decodes across all feeding receivers: one row per (slot, band, msg),
+    # tagged with which receivers heard it and which same-band ones missed it.
+    groups = {}
+    for d in involved:
+        cmsg, _ap, _hh = _canon_decode_msg(d["msg"])
+        slot = round((d.get("time_ms") or 0) / 15000)
+        band = d.get("band") or (dxcluster.freq_to_band(d.get("rf_khz") or 0) or "")
+        key = (slot, band, cmsg)
+        g = groups.get(key)
+        if g is None:
+            g = {"d": d, "band": band, "time_ms": d.get("time_ms") or 0,
+                 "ts": d["ts"], "heard": {}}
+            groups[key] = g
+        rx = _wsjtx_spotter_label(d.get("client_id") or "")
+        s = d.get("snr")
+        if rx not in g["heard"] or (s is not None and (g["heard"][rx] is None or s > g["heard"][rx])):
+            g["heard"][rx] = s
+
     thread = []
-    for d in involved[-limit:]:
-        up = d["msg"].upper().split()
+    for g in sorted(groups.values(), key=lambda x: (x["time_ms"], x["ts"]))[-limit:]:
+        d = g["d"]
+        msg = d["msg"]
+        up = msg.upper().split()
         # transmitter: 2nd token for directed msgs; the CQ-call for a CQ
         if up and up[0] == "CQ":
             idx = 2 if (len(up) >= 2 and up[1] in _CQ_PREFIX_WORDS) else 1
             txr = up[idx] if len(up) > idx else ""
         else:
             txr = up[1] if len(up) >= 2 else ""
-        # Time from the decode's own timeslot (time_ms since 00:00 UTC), so it's
-        # second-accurate to the FT8 slot (:00/:15/:30/:45) like WSJT-X — not the
-        # slightly-later moment Grayline ingested it. Fall back to ingest ts if absent.
-        tms = d.get("time_ms") or 0
+        tms = g["time_ms"]
         if tms:
             hh, rem = divmod(tms // 1000, 3600); mm, ss = divmod(rem, 60)
             hms = "%02d:%02d:%02d" % (hh % 24, mm, ss)
         else:
-            hms = time.strftime("%H:%M:%S", time.gmtime(d["ts"]))
+            hms = time.strftime("%H:%M:%S", time.gmtime(g["ts"]))
+        heard = g["heard"]
+        missed = sorted(_roster(g["band"]) - set(heard.keys()))
+        # Advance cue: the target sent something directed at ME, my operating
+        # instance did NOT decode it, but another receiver did → go advance WSJT-X.
+        directed_to_me = (len(up) >= 2 and up[0] == me and up[1] == call_u)
+        flag_advance = bool(op_label and op_label not in heard and directed_to_me)
+        best = None
+        for s in heard.values():
+            if s is not None and (best is None or s > best):
+                best = s
         thread.append({
-            "hms": hms, "snr": d["snr"], "dt": d.get("dt", 0.0),
-            "df": d["df"], "msg": d["msg"], "mine": bool(me and txr == me),
+            "hms": hms, "snr": best, "dt": d.get("dt", 0.0),
+            "df": d["df"], "msg": msg, "mine": bool(me and txr == me),
+            "heard": [{"rx": r, "snr": heard[r]} for r in sorted(heard)],
+            "missed": missed,
+            "op_heard": (op_label in heard) if op_label else None,
+            "flag_advance": flag_advance,
         })
-    return {"call": call_u, "thread": thread, "state": state, "detail": detail}
+    return {"call": call_u, "thread": thread, "state": state, "detail": detail,
+            "operating": op_label}
 
 
 # ── Decoder / receiver A/B evaluation (/decoder-eval) ────────────────────────
@@ -945,8 +1010,11 @@ def _canon_decode_msg(msg: str):
     """(canonical_msg, had_ap, had_hash) for cross-decoder matching."""
     toks = (msg or "").upper().split()
     had_ap = False
-    while toks and _AP_MARK_RE.match(toks[-1]):
-        had_ap = True
+    # Strip trailing decoder annotations: AP-type marker (aN) and the '?'
+    # low-confidence flag (WSJT-X-Improved) — either/both, in any trailing order.
+    while toks and (_AP_MARK_RE.match(toks[-1]) or toks[-1] == "?"):
+        if toks[-1] != "?":
+            had_ap = True
         toks.pop()
     had_hash = False
     out = []
@@ -6871,15 +6939,27 @@ function renderStationDetail(call) {
     for (const ln of d.thread) {
       const snr = (ln.snr === null || ln.snr === undefined) ? "" : ((ln.snr > 0 ? "+" : "") + ln.snr);
       const dt = (ln.dt === null || ln.dt === undefined) ? "" : ln.dt.toFixed(1);
-      // Highlight: my interleaved TX lines = red bg / white text; the target's
-      // CQ / RRR / RR73 lines = green bg / black text; everything else normal.
+      // Highlight: an "advance" row (a receiver other than the one you're driving
+      // caught a message aimed at you) = amber; my interleaved TX lines = red bg;
+      // the target's CQ / RRR / RR73 lines = green bg; everything else normal.
       const _toks = (ln.msg || '').toUpperCase().split(' ');
       const _hl = _toks.includes('CQ') || _toks.includes('RRR') || _toks.includes('RR73');
       let col;
-      if (ln.mine) col = 'background:#c0392b;color:#fff;font-weight:bold';
+      if (ln.flag_advance) col = 'background:#8a5a12;color:#ffe9c2;font-weight:bold';
+      else if (ln.mine) col = 'background:#c0392b;color:#fff;font-weight:bold';
       else if (_hl) col = 'background:#37b24d;color:#000';
       else col = 'color:#cfe3ee';
-      h += thRow(escapeHTML(ln.hms), snr, dt, (ln.df || ""), escapeHTML(ln.msg), col);
+      // RX-diversity: badge which receivers heard it (+ struck ones that missed),
+      // only when >1 receiver is in play, so the single-decoder view is unchanged.
+      const heard = ln.heard || [], missed = ln.missed || [];
+      let badge = '';
+      if (heard.length + missed.length > 1) {
+        const hb = heard.map(x => escapeHTML(x.rx)).join(',');
+        const mb = missed.length ? ' <span style="color:#8a6a6a;text-decoration:line-through">' + missed.map(escapeHTML).join(',') + '</span>' : '';
+        badge = ' <span style="color:#6fae7f;font-size:0.85em">&#9666;' + hb + '</span>' + mb;
+      }
+      const adv = ln.flag_advance ? '<span title="a receiver you are not driving caught this &mdash; advance WSJT-X">&#8635; </span>' : '';
+      h += thRow(escapeHTML(ln.hms), snr, dt, (ln.df || ""), adv + escapeHTML(ln.msg) + badge, col);
     }
     h += '</div>';
   }
