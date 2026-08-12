@@ -593,6 +593,11 @@ async def flex_inject_worker():
 # Reply UDP packets can be sent back to the right WSJT-X.
 _wsjtx_state: dict[str, dict] = {}
 _wsjtx_state_lock = threading.Lock()
+# Last time we heard ANY packet (heartbeat/status/decode) from a client_id.
+# Keyed alive-detection: MSHV only sends Status WHILE decoding, so on a dead
+# band it drops to heartbeats — Status freshness would falsely read "silent".
+_wsjtx_last_seen: dict[str, float] = {}
+_wsjtx_last_seen_lock = threading.Lock()
 _wsjtx_transport = None  # set by the listener task on startup; reused for sends
 
 # FT8 message text → spotted callsign + grid extractor.
@@ -827,26 +832,38 @@ def _eval_db_conn():
     return c
 
 def _eval_participant_band(label):
-    """Current band of the (live) decoder with this label, or None if silent."""
+    """Band of the decoder with this label, or None if TRULY silent. 'Alive'
+    keys on ANY packet (heartbeats too), so a decoder that goes Status-quiet on a
+    DEAD BAND — MSHV only Statuses while decoding — isn't misread as dead. Band is
+    its last-known Status dial (it hasn't retuned, it's just not decoding)."""
     now = time.time()
+    seen = 0.0
+    with _wsjtx_last_seen_lock:
+        for cid, ts in _wsjtx_last_seen.items():
+            if _wsjtx_spotter_label(cid) == label and ts > seen:
+                seen = ts
+    if now - seen >= EVAL_HEALTH_TTL:
+        return None
+    dial = 0
     with _wsjtx_state_lock:
         for cid, st in _wsjtx_state.items():
-            if _wsjtx_spotter_label(cid) != label:
-                continue
-            if now - st.get("ts", 0) >= EVAL_HEALTH_TTL:
-                return None
-            dial = st.get("dial_freq_hz", 0)
-            return dxcluster.freq_to_band(dial / 1000.0) if dial else None
-    return None
+            if _wsjtx_spotter_label(cid) == label:
+                dial = st.get("dial_freq_hz", 0) or dial
+    return dxcluster.freq_to_band(dial / 1000.0) if dial else None
 
 def _eval_live_decoders():
     """[{label, band, alive}] for every decoder heard recently (from _wsjtx_state)."""
     now = time.time()
+    seen = {}
+    with _wsjtx_last_seen_lock:
+        for cid, ts in _wsjtx_last_seen.items():
+            lbl = _wsjtx_spotter_label(cid)
+            seen[lbl] = max(seen.get(lbl, 0), ts)
     out = {}
     with _wsjtx_state_lock:
         for cid, st in _wsjtx_state.items():
             lbl = _wsjtx_spotter_label(cid)
-            alive = now - st.get("ts", 0) < EVAL_HEALTH_TTL
+            alive = (now - seen.get(lbl, 0)) < EVAL_HEALTH_TTL   # any packet, heartbeats too
             dial = st.get("dial_freq_hz", 0)
             band = dxcluster.freq_to_band(dial / 1000.0) if dial else ""
             if lbl not in out or alive:
@@ -2778,8 +2795,12 @@ def _wsjtx_handle_datagram(data: bytes, addr: tuple):
         return
     _forward_wsjtx(data)   # mirror raw datagram to GridTracker / other consumers
     try:
-        from wsjtx_udp import (parse_message, MSG_HEARTBEAT, MSG_STATUS,
+        from wsjtx_udp import (parse_message, parse_header, MSG_HEARTBEAT, MSG_STATUS,
                                MSG_DECODE, MSG_QSO_LOGGED)
+        _hdr = parse_header(data)
+        if _hdr and _hdr[1]:
+            with _wsjtx_last_seen_lock:
+                _wsjtx_last_seen[_hdr[1]] = time.time()
         msg_type, parsed = parse_message(data)
         if msg_type is None or parsed is None:
             return
