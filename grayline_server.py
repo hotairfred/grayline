@@ -846,6 +846,58 @@ def _wsjtx_reply_target(band: str, freq_khz: float | None = None,
                                if primary_label else "no primary on band")}
 
 
+def _wsjtx_primary_state(band: str | None = None, prefer_tx: bool = False) -> dict | None:
+    """Pick a live WSJT-X instance for a per-station control action (Halt Tx /
+    Enable Tx / preload), honoring the PRIMARY-decoder preference instead of
+    'grab the first instance' — the same intent as _wsjtx_reply_target but for
+    actions that carry no per-decode match. Optionally scoped to a band (so a
+    multi-band multi-instance setup hits the right slice); with prefer_tx, an
+    instance that is actually transmitting wins (Halt should stop whoever is
+    keying). Returns a state dict copy or None."""
+    cutoff = time.time() - WSJTX_STATE_TTL_SEC
+    with _wsjtx_state_lock:
+        live = [dict(s) for s in _wsjtx_state.values()
+                if s["ts"] >= cutoff and s.get("source_addr")]
+    if not live:
+        return None
+    pool = live
+    if band:
+        on_band = [s for s in live
+                   if dxcluster.freq_to_band(s["dial_freq_hz"] / 1000.0) == band]
+        if on_band:
+            pool = on_band
+    if prefer_tx:
+        txing = [s for s in pool if s.get("transmitting") or s.get("tx_enabled")]
+        if txing:
+            return max(txing, key=lambda s: s["ts"])
+    primaries = [s for s in pool if _wsjtx_is_primary(s["client_id"])]
+    if primaries:
+        return max(primaries, key=lambda s: s["ts"])
+    return max(pool, key=lambda s: s["ts"])
+
+
+def _band_from_spot_cache(dx_call: str) -> str:
+    """Band of the most-recent cached spot for a call (prefers our own -LOCAL
+    decode). Lets per-station TX controls scope to the call's band so a
+    multi-band, multi-instance setup targets the right slice."""
+    if not dx_call:
+        return ""
+    target = dx_call.strip().upper()
+    best = ""
+    with _lock:
+        for rec in _cache.values():
+            if (rec.get("dx_call", "") or "").upper() != target:
+                continue
+            b = rec.get("band", "") or ""
+            if not b:
+                continue
+            if (rec.get("source", "") or "").endswith("-LOCAL"):
+                return b            # our own decode wins outright
+            if not best:
+                best = b
+    return best
+
+
 def _wsjtx_status_snapshot() -> dict | None:
     """Compact view of the latest WSJT-X Status, for the live-view header readout:
     what we're sending, whether Tx is armed/keyed, who we're working, the dial."""
@@ -9482,8 +9534,8 @@ class Handler(BaseHTTPRequestHandler):
             _q = parse_qs(urlparse(self.path).query)
             _call = (_q.get("call", [""])[0] or "").strip().upper()
             _grid = (_q.get("grid", [""])[0] or "").strip().upper()
-            with _wsjtx_state_lock:
-                _st = next((dict(s) for s in _wsjtx_state.values() if s.get("source_addr")), None)
+            # Route to the PRIMARY decoder on the call's band, not "first instance".
+            _st = _wsjtx_primary_state(_band_from_spot_cache(_call) or None)
             if not _call:
                 _res = {"ok": False, "error": "need ?call=CALL[&grid=GRID]"}
             elif not _st:
@@ -9506,8 +9558,9 @@ class Handler(BaseHTTPRequestHandler):
             # the per-station "Halt TX" button. (Enable TX uses the /api/tune reply
             # path; WSJT-X has no 'enable Tx' UDP message.)
             import wsjtx_udp, socket
-            with _wsjtx_state_lock:
-                _sth = next((dict(s) for s in _wsjtx_state.values() if s.get("source_addr")), None)
+            # Halt should stop whoever is actually keying — prefer the transmitting
+            # instance, else the primary decoder (not just "first instance").
+            _sth = _wsjtx_primary_state(prefer_tx=True)
             if not _sth:
                 _resh = {"ok": False, "error": "no WSJT-X client connected (source_addr unknown)"}
             else:
@@ -9532,8 +9585,9 @@ class Handler(BaseHTTPRequestHandler):
             _gride = (_qe.get("grid", [""])[0] or "").strip().upper()
             if not _gride and _calle:
                 _gride = (_grid_from_spot_cache(_calle) or "").strip().upper()
-            with _wsjtx_state_lock:
-                _ste = next((dict(s) for s in _wsjtx_state.values() if s.get("source_addr")), None)
+            # Enable = start working this station THROUGH the primary decoder on
+            # its band (not "first instance"), so you operate via WSJT-X-Improved.
+            _ste = _wsjtx_primary_state(_band_from_spot_cache(_calle) or None)
             if not _calle:
                 _rese = {"ok": False, "error": "need ?call=CALL[&grid=GRID]"}
             elif not _ste:
