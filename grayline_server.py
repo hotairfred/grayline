@@ -191,6 +191,14 @@ _wsjtx_fwd_sock = None                # lazily created in _forward_wsjtx
 WSJTX_AUDIO_MIN_HZ = 200             # WSJT-X passband minimum (below this, decoder doesn't see signal)
 WSJTX_AUDIO_MAX_HZ = 3000            # WSJT-X passband maximum
 WSJTX_STATE_TTL_SEC = 60             # forget WSJT-X state if no heartbeat/status for this long
+# Label prefixes that mark the PRIMARY operating decoder (WSJT-X-Improved). When
+# several decoders share one DAX/band (a decoder-comparison run: AethC + MSHV +
+# JTDX all on 6m), a click-to-tune Reply routes to the primary whenever it
+# actually decoded the signal; a non-primary is used only as a flagged
+# fall-through when the primary missed the decode. Fred's Improved instances are
+# AethB/C/D (per-band Aether slices), so a case-insensitive "Aeth" prefix marks
+# them and a new band ('AethE') needs no config change.
+WSJTX_PRIMARY_LABELS = [s.strip() for s in CONFIG.get("wsjtx_primary_labels", ["Aeth"]) if s and s.strip()]
 
 # N1MM / SDC-Connectors QSO logging
 # Listen for N1MM-compatible <contactinfo> UDP broadcasts (from N1MM Logger+ or
@@ -689,6 +697,18 @@ def _wsjtx_spotter_label(client_id: str) -> str:
     return cid
 
 
+def _wsjtx_is_primary(client_id: str) -> bool:
+    """True if this WSJT-X instance is the designated PRIMARY operating decoder
+    (WSJT-X-Improved). Click-to-tune Replies route to the primary whenever it
+    actually decoded the signal; a non-primary (MSHV/JTDX) is a flagged
+    fall-through used only when the primary missed the decode. Match is a
+    case-insensitive label prefix (WSJTX_PRIMARY_LABELS)."""
+    if not WSJTX_PRIMARY_LABELS:
+        return False
+    lbl = _wsjtx_spotter_label(client_id).upper()
+    return any(lbl.startswith(p.upper()) for p in WSJTX_PRIMARY_LABELS)
+
+
 def _wsjtx_state_update(client_id: str, parsed: dict, source_addr: tuple):
     """Refresh per-client WSJT-X state from a parsed Status message."""
     with _wsjtx_state_lock:
@@ -761,6 +781,69 @@ def _wsjtx_state_for_band(band: str, freq_khz: float | None = None) -> dict | No
         if in_window:
             return max(in_window, key=lambda s: s["ts"])
     return max(matches, key=lambda s: s["ts"])
+
+
+def _wsjtx_reply_target(band: str, freq_khz: float | None = None,
+                        decoded_by: set | None = None) -> tuple:
+    """Pick the WSJT-X instance to send a click-to-tune Reply to, honoring the
+    PRIMARY-decoder preference with a flagged fall-through.
+
+    Returns (state, info). state is the chosen instance state dict (or None);
+    info = {fell_through: bool, primary_label: str|None, target_label: str|None,
+    reason: str}.
+
+    Same precedence shape as the spot invariant — primary always wins; when it
+    can't serve, another can:
+      - Candidate pool = instances live on `band`; with freq_khz, prefer those
+        whose audio passband CONTAINS the signal (can actually hear it).
+      - If decoded_by is given (client_ids that produced THIS local decode),
+        restrict candidates to that set: a Reply only matches an instance that
+        actually decoded the signal. This is what makes the fall-through honest.
+      - Among candidates the primary (WSJT-X-Improved) wins. Only if no primary
+        is a candidate do we fall through to the most-recent non-primary and set
+        fell_through=True so the caller can tell the operator."""
+    none_info = {"fell_through": False, "primary_label": None,
+                 "target_label": None, "reason": ""}
+    if not band:
+        return None, {**none_info, "reason": "no band"}
+    cutoff = time.time() - WSJTX_STATE_TTL_SEC
+    with _wsjtx_state_lock:
+        live = [dict(s) for s in _wsjtx_state.values() if s["ts"] >= cutoff]
+    band_matches = [s for s in live
+                    if dxcluster.freq_to_band(s["dial_freq_hz"] / 1000.0) == band]
+    if not band_matches:
+        return None, {**none_info, "reason": f"no WSJT-X on {band}"}
+    # Prefer instances whose passband actually contains the signal.
+    pool = band_matches
+    if freq_khz is not None:
+        in_window = [s for s in band_matches
+                     if WSJTX_AUDIO_MIN_HZ
+                     <= round((freq_khz - s["dial_freq_hz"] / 1000.0) * 1000)
+                     <= WSJTX_AUDIO_MAX_HZ]
+        if in_window:
+            pool = in_window
+    # A Reply only matches an instance that actually decoded this signal. If we
+    # know who decoded it, restrict to them; if that intersection is empty (the
+    # decoders that had it have since gone stale), keep the pool best-effort so
+    # the caller still routes against a real dial (honest "adjust dial" report).
+    if decoded_by:
+        decoded_pool = [s for s in pool if s["client_id"] in decoded_by]
+        if decoded_pool:
+            pool = decoded_pool
+    primary_on_band = [s for s in band_matches if _wsjtx_is_primary(s["client_id"])]
+    primary_label = (_wsjtx_spotter_label(primary_on_band[0]["client_id"])
+                     if primary_on_band else None)
+    primaries = [s for s in pool if _wsjtx_is_primary(s["client_id"])]
+    if primaries:
+        target = max(primaries, key=lambda s: s["ts"])
+        return target, {"fell_through": False, "primary_label": primary_label,
+                        "target_label": _wsjtx_spotter_label(target["client_id"]),
+                        "reason": "primary"}
+    target = max(pool, key=lambda s: s["ts"])
+    return target, {"fell_through": True, "primary_label": primary_label,
+                    "target_label": _wsjtx_spotter_label(target["client_id"]),
+                    "reason": ("primary missed this decode"
+                               if primary_label else "no primary on band")}
 
 
 def _wsjtx_status_snapshot() -> dict | None:
@@ -1577,9 +1660,27 @@ def _ingest_wsjtx_decode(parsed: dict, source_addr: tuple):
     with _lock:
         cached = _cache.get(cache_key)
         if cached and cached.get("source") == "WSJTX-LOCAL":
-            cached["wsjtx_time_ms"] = parsed.get("time_ms", 0) or 0
-            cached["wsjtx_delta_time"] = parsed.get("delta_time", 0.0) or 0.0
-            cached["wsjtx_glyph"] = parsed.get("mode", "~") or "~"
+            rec = {
+                "time_ms": parsed.get("time_ms", 0) or 0,
+                "delta_time": parsed.get("delta_time", 0.0) or 0.0,
+                "delta_freq": delta_freq,
+                "snr": parsed.get("snr"),
+                "glyph": parsed.get("mode", "~") or "~",
+            }
+            # Per-instance Reply keys: which instances decoded THIS signal, each
+            # with its own time/dt/df. A Reply only matches the recent-decode
+            # list of an instance that actually decoded it, so the click-to-tune
+            # target must come from this set (see _wsjtx_reply_target).
+            by = cached.get("wsjtx_by")
+            if not isinstance(by, dict):
+                by = {}
+            by[client_id] = rec
+            cached["wsjtx_by"] = by
+            # Flat keys kept as a generic last-decoder-wins fallback for paths
+            # with no per-instance record (external/synthetic spots).
+            cached["wsjtx_time_ms"] = rec["time_ms"]
+            cached["wsjtx_delta_time"] = rec["delta_time"]
+            cached["wsjtx_glyph"] = rec["glyph"]
 
 
 DXCC_CHALLENGE_BANDS = ("160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m")
@@ -7319,6 +7420,29 @@ setInterval(() => { expandedCalls.forEach(fetchStationDetail); }, 5000);
 // release can't swallow it. The old "click" needed a clean down+up on the exact
 // same spot — which is why it felt like it wanted a double-click or a precise hit
 // right on the callsign.
+// Lightweight toast — used to surface the click-to-tune primary-decoder
+// fall-through ("AethC missed this, working via JTDX") in the same amber the
+// live-thread flag_advance cue uses. Auto-dismisses; no dependencies.
+function grayToast(msg, kind) {
+  let host = document.getElementById("gray-toasts");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "gray-toasts";
+    host.style.cssText = "position:fixed;right:14px;bottom:14px;z-index:9999;display:flex;flex-direction:column;gap:6px;max-width:min(92vw,420px)";
+    document.body.appendChild(host);
+  }
+  const t = document.createElement("div");
+  const amber = kind === "amber";
+  t.style.cssText = "padding:9px 13px;border-radius:8px;font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;"
+    + "box-shadow:0 4px 14px rgba(0,0,0,.45);opacity:0;transition:opacity .18s;"
+    + (amber ? "background:#8a5a12;color:#ffe9c2;border:1px solid #c98a2a"
+             : "background:#1a2330;color:#c8d2dc;border:1px solid #2b3a4d");
+  t.textContent = msg;
+  host.appendChild(t);
+  requestAnimationFrame(() => { t.style.opacity = "1"; });
+  setTimeout(() => { t.style.opacity = "0"; setTimeout(() => t.remove(), 220); }, 6000);
+}
+
 document.addEventListener("mousedown", (ev) => {
   if (ev.button !== 0) return;                    // left button only
   if (ev.target.closest("button.aim")) return;    // the beam-aim button handles its own click
@@ -7339,6 +7463,10 @@ document.addEventListener("mousedown", (ev) => {
   }).then(r => r.json()).then(j => {
     if (j.ok) {
       console.log(`tuned ${call} on ${freq}: ${j.message || ''}`);
+      if (j.primary_missed) {
+        const pl = j.primary_label || "primary decoder";
+        grayToast(`⚑ ${pl} missed ${call} — working via ${j.worked_via}`, "amber");
+      }
     } else {
       // Surface the backend's real reason (it lives in .message, not .error).
       console.warn(`tune ${call} on ${freq} FAILED [${j.route||'?'}]: ${j.message || j.error || 'unknown'}`);
@@ -9772,14 +9900,31 @@ class Handler(BaseHTTPRequestHandler):
         # ---- WSJT-X-mode routing: exclusive, band-gated ----
         if mode_in in WSJTX_MODES:
             results["route"] = "wsjtx"
-            # Pass freq so multi-slice 6m routes to the instance that can hear
-            # the signal (SliceA@50.313 vs SliceB@50.323), not just the newest.
-            state = _wsjtx_state_for_band(spot_band, freq_khz)
+            # Look up the cached spot FIRST: for a local decode it records which
+            # instances actually decoded this signal (wsjtx_by), and a Reply only
+            # matches an instance that decoded it — so that set gates the target.
+            # WSJT-X matches Reply packets by the original FT8 message text (and
+            # approximate snr/time/delta_freq); the cache holds those.
+            cache_key = _spot_dedup_key(spot_band, mode_in, freq_khz, dx_call)
+            with _lock:
+                cached = _cache.get(cache_key)
+            is_local = bool(cached and cached.get("source") == "WSJTX-LOCAL")
+            decoded_by = set((cached.get("wsjtx_by") or {}).keys()) if is_local else None
+
+            # Route to the PRIMARY decoder (WSJT-X-Improved) when it decoded the
+            # signal; fall through to a non-primary only when the primary missed
+            # it, flagged so the operator knows. freq disambiguates multi-slice.
+            state, route_info = _wsjtx_reply_target(spot_band, freq_khz, decoded_by)
             if state is None:
                 results["message"] = (f"no WSJT-X on {spot_band}; no action "
                                       f"(operator-respect rule for {mode_in})")
                 self._send(json.dumps(results).encode(), "application/json")
                 return
+            # Structured flag for the UI: did we fall off the primary decoder?
+            results["primary_missed"] = route_info["fell_through"]
+            results["worked_via"] = route_info["target_label"]
+            results["primary_label"] = route_info["primary_label"]
+
             dial_khz = state["dial_freq_hz"] / 1000.0
             audio_hz = round((freq_khz - dial_khz) * 1000)
             if not (WSJTX_AUDIO_MIN_HZ <= audio_hz <= WSJTX_AUDIO_MAX_HZ):
@@ -9789,15 +9934,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(json.dumps(results).encode(), "application/json")
                 return
 
-            # WSJT-X matches Reply packets by the original FT8 message text
-            # (and approximate snr/time/delta_freq). Look up the cached spot
-            # to pull the exact message + snr that were originally broadcast.
-            # If the spot came from WSJT-X locally, comment IS the FT8 message
-            # text. For external spots we synthesize a plausible CQ string —
+            # For external spots we synthesize a plausible CQ string below —
             # WSJT-X's fuzzy match may or may not lock on, but we try.
-            cache_key = _spot_dedup_key(spot_band, mode_in, freq_khz, dx_call)
-            with _lock:
-                cached = _cache.get(cache_key)
 
             # Not locally decoded (a peer-spot, or a cluster spot we can't hear):
             # a Reply can't match a decode we never had, so PRELOAD it via Configure
@@ -9814,7 +9952,12 @@ class Handler(BaseHTTPRequestHandler):
                     sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                     sk.sendto(pkt, state["source_addr"]); sk.close()
                     results["ok"] = True
-                    results["message"] = (f"WSJT-X preloaded {dx_call} "
+                    pre = ""
+                    if route_info["fell_through"]:
+                        pl = route_info["primary_label"] or "primary"
+                        pre = (f"⚑ {pl} not on {spot_band} — staged on "
+                               f"{route_info['target_label']}. ")
+                    results["message"] = (pre + f"WSJT-X preloaded {dx_call} "
                                           f"({dx_grid or 'no grid'}) via Configure — staged, no "
                                           f"decode needed (src="
                                           f"{cached.get('source','?') if cached else 'no-cache'})")
@@ -9842,10 +9985,23 @@ class Handler(BaseHTTPRequestHandler):
             # (stored at ingest). WSJT-X uses these as keys to find the matching
             # decode in its history. Falling back to current time would fail to match.
             import wsjtx_udp
-            if cached and cached.get("source") == "WSJTX-LOCAL":
-                reply_time_ms = cached.get("wsjtx_time_ms", 0)
-                reply_delta_time = cached.get("wsjtx_delta_time", 0.0)
-                reply_glyph = cached.get("wsjtx_glyph", "~")
+            if is_local:
+                # Use the CHOSEN instance's own decode keys — a Reply matches
+                # only against the recent-decode list of the instance we send it
+                # to, so the primary's time/dt/df (not the last decoder's) must
+                # go on the wire. Fall back to the flat last-decoder keys if the
+                # target somehow has no per-instance record.
+                rec = (cached.get("wsjtx_by") or {}).get(state["client_id"])
+                if rec:
+                    reply_time_ms = rec["time_ms"]
+                    reply_delta_time = rec["delta_time"]
+                    reply_glyph = rec["glyph"]
+                    if rec.get("snr") is not None:
+                        spot_snr = rec["snr"]
+                else:
+                    reply_time_ms = cached.get("wsjtx_time_ms", 0)
+                    reply_delta_time = cached.get("wsjtx_delta_time", 0.0)
+                    reply_glyph = cached.get("wsjtx_glyph", "~")
             else:
                 # External spot fallback — WSJT-X likely won't match, but try anyway.
                 reply_time_ms = wsjtx_udp.current_time_ms()
@@ -9869,7 +10025,12 @@ class Handler(BaseHTTPRequestHandler):
                 sock.sendto(pkt, state["source_addr"])
                 sock.close()
                 results["ok"] = True
-                results["message"] = (f"WSJT-X reply sent: client={state['client_id']} "
+                pre = ""
+                if route_info["fell_through"]:
+                    pl = route_info["primary_label"] or "primary"
+                    pre = (f"⚑ {pl} didn't have this decode — replied via "
+                           f"{route_info['target_label']}. ")
+                results["message"] = (pre + f"WSJT-X reply sent: client={state['client_id']} "
                                       f"audio={audio_hz} Hz dial={dial_khz:.1f} kHz "
                                       f"snr={spot_snr} msg={msg_text!r} "
                                       f"time_ms={reply_time_ms} dt={reply_delta_time:.2f} glyph={reply_glyph!r} "
