@@ -6742,12 +6742,29 @@ function toggleBandMode(band, mode, enabled) {
   saveBandModeMap(bandModesDisabled);
 }
 
-// Active tab — which band is currently displayed
+// Active tab — which band is currently displayed.
+// State lives in THIS tab's URL (?band=), not just localStorage, so each
+// window/tab can hold a DIFFERENT band — open /?band=6m and /?band=20m side by
+// side and they stay independent (localStorage is one shared bucket per browser,
+// which is why every tab used to converge). localStorage is kept as the
+// last-used default a fresh window inherits until you pick a band.
+// NOTE: only the BAND is per-window here; the toggle prefs (wanted/marathon/WAE/
+// radius/mode overrides) are still per-browser localStorage. Full per-window
+// independence = push all of them into the URL — see the design note in memory
+// (project: grayline live-view per-window state).
 function getActiveBand() {
+  const u = new URLSearchParams(location.search).get("band");
+  if (u !== null) return u;                 // this tab's own choice ("*" = All) wins
   return localStorage.getItem("grayline_active_band") || "";
 }
 function setActiveBand(b) {
-  localStorage.setItem("grayline_active_band", b);
+  // Pin THIS tab to the band via its own URL (independent across tabs; the view
+  // becomes bookmarkable/shareable too). Once a tab has ?band= it no longer
+  // follows the shared localStorage default, so tabs stop clobbering each other.
+  const url = new URL(location.href);
+  url.searchParams.set("band", b || "*");
+  history.replaceState(null, "", url);
+  localStorage.setItem("grayline_active_band", b);   // default for the NEXT new window
 }
 
 function renderSettingsPanel(spots) {
@@ -9372,7 +9389,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        # Root route tolerates a query string so a bookmarked/shared/reloaded
+        # per-window band view (/?band=6m) still serves the live page, not a 404.
+        if self.path in ("/", "/index.html") or self.path.startswith(("/?", "/index.html?")):
             # Inject the FFMA grid list as a JS array literal into the page so
             # the client doesn't need a second fetch + cache step. ~3KB.
             ffma_js = ",".join('"' + g + '"' for g in _FFMA_GRIDS)
