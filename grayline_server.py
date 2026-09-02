@@ -607,6 +607,7 @@ _wsjtx_state_lock = threading.Lock()
 _wsjtx_last_seen: dict[str, float] = {}
 _wsjtx_last_seen_lock = threading.Lock()
 _wsjtx_transport = None  # set by the listener task on startup; reused for sends
+_wsjtx_loop = None       # asyncio event loop owning _wsjtx_transport (for threadsafe sends from the HTTP thread)
 
 # FT8 message text → spotted callsign + grid extractor.
 # Standard message forms:
@@ -2895,6 +2896,33 @@ def _forward_wsjtx(data: bytes):
         log.debug("WSJT-X forward failed: %s", e)
 
 
+def _wsjtx_send(pkt: bytes, addr) -> None:
+    """Send a client→WSJT-X control packet (Reply/Configure/Halt) to `addr`
+    FROM the :2237 listener socket, so consumers using a *connected* UDP socket
+    accept it. Decodium's MessageClient (kept from WSJT-X) filters inbound by
+    peer address:port, so a reply from a throwaway ephemeral port is dropped —
+    vanilla WSJT-X is lenient and takes any source, Decodium is not. Sending
+    from :2237 makes both accept it.
+
+    The :2237 socket is an asyncio transport owned by the event-loop thread, but
+    these sends originate on the HTTP handler thread — so marshal onto the loop
+    with call_soon_threadsafe (touching the transport cross-thread is unsafe).
+    That thread-affinity is exactly why the old code used a throwaway socket;
+    this keeps the safety AND fixes the source port. Falls back to a throwaway
+    socket if the transport/loop aren't up yet (degrades to the old behavior)."""
+    if _wsjtx_transport is not None and _wsjtx_loop is not None:
+        try:
+            _wsjtx_loop.call_soon_threadsafe(_wsjtx_transport.sendto, pkt, addr)
+            return
+        except Exception as e:
+            log.debug("threadsafe WSJT-X send failed, using ephemeral fallback: %s", e)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.sendto(pkt, addr)
+    finally:
+        s.close()
+
+
 # WSJT-X message types a CLIENT sends TO WSJT-X (never sent *by* it): Reply(4),
 # HaltTx(8), FreeText(9), Location(11), HighlightCallsign(13),
 # SwitchConfiguration(14), Configure(15). Receiving one on our listen port means
@@ -2970,8 +2998,9 @@ def _wsjtx_handle_datagram(data: bytes, addr: tuple):
 
 class _WsjtxProtocol(asyncio.DatagramProtocol):
     def connection_made(self, transport):
-        global _wsjtx_transport
+        global _wsjtx_transport, _wsjtx_loop
         _wsjtx_transport = transport
+        _wsjtx_loop = asyncio.get_running_loop()
         sock = transport.get_extra_info("sockname")
         log.info("WSJT-X UDP listener up on %s:%d", sock[0], sock[1])
 
@@ -9563,8 +9592,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     _pkt = wsjtx_udp.configure(client_id=_st["client_id"], dx_call=_call,
                                                dx_grid=_grid, generate_messages=True)
-                    _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    _s.sendto(_pkt, _st["source_addr"]); _s.close()
+                    _wsjtx_send(_pkt, _st["source_addr"])
                     _res = {"ok": True, "call": _call, "grid": _grid,
                             "client": _st["client_id"], "sent_to": list(_st["source_addr"])}
                     log.info("wsjtx_preload TEST: Configure %s/%s -> %s (client %s)",
@@ -9585,8 +9613,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     _pkth = wsjtx_udp.halt_tx(client_id=_sth["client_id"], auto_only=False)
-                    _sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    _sk.sendto(_pkth, _sth["source_addr"]); _sk.close()
+                    _wsjtx_send(_pkth, _sth["source_addr"])
                     _resh = {"ok": True, "sent_to": list(_sth["source_addr"])}
                     log.info("wsjtx_halt: Halt Tx -> %s (client %s)", _sth["source_addr"], _sth["client_id"])
                 except Exception as _e:
@@ -9616,8 +9643,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:  # 1) Configure over UDP: select the station (set DX call + grid).
                     _pkte = wsjtx_udp.configure(client_id=_ste["client_id"], dx_call=_calle,
                                                 dx_grid=_gride, generate_messages=True)
-                    _ske = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    _ske.sendto(_pkte, _ste["source_addr"]); _ske.close()
+                    _wsjtx_send(_pkte, _ste["source_addr"])
                     _rese["configure"] = "sent"
                 except Exception as _e:
                     _rese["configure"] = f"failed: {_e}"
@@ -10022,8 +10048,7 @@ class Handler(BaseHTTPRequestHandler):
                     pkt = wsjtx_udp.configure(client_id=state["client_id"],
                                               dx_call=dx_call, dx_grid=dx_grid,
                                               generate_messages=True)
-                    sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    sk.sendto(pkt, state["source_addr"]); sk.close()
+                    _wsjtx_send(pkt, state["source_addr"])
                     results["ok"] = True
                     pre = ""
                     if route_info["fell_through"]:
@@ -10093,10 +10118,7 @@ class Handler(BaseHTTPRequestHandler):
                     low_confidence=False,
                     modifiers=0,
                 )
-                import socket
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.sendto(pkt, state["source_addr"])
-                sock.close()
+                _wsjtx_send(pkt, state["source_addr"])
                 results["ok"] = True
                 pre = ""
                 if route_info["fell_through"]:
