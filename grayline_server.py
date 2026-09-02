@@ -199,12 +199,6 @@ WSJTX_STATE_TTL_SEC = 60             # forget WSJT-X state if no heartbeat/statu
 # AethB/C/D (per-band Aether slices), so a case-insensitive "Aeth" prefix marks
 # them and a new band ('AethE') needs no config change.
 WSJTX_PRIMARY_LABELS = [s.strip() for s in CONFIG.get("wsjtx_primary_labels", ["Aeth"]) if s and s.strip()]
-# Label prefixes for instances that should be STAGED (Configure = prefill the DX
-# call, NO auto-TX) instead of WORKED (Reply = "work now", which auto-transmits).
-# Decodium treats an inbound Reply as "key up immediately"; for a safe cockpit we
-# stage it so keying stays a deliberate second action (no surprise TX into the
-# amp). Default = Fred's Decodium instances (DEC*). WSJT-X-family gets Reply.
-WSJTX_STAGE_ONLY_LABELS = [s.strip() for s in CONFIG.get("wsjtx_stage_only_labels", ["DEC"]) if s and s.strip()]
 
 # N1MM / SDC-Connectors QSO logging
 # Listen for N1MM-compatible <contactinfo> UDP broadcasts (from N1MM Logger+ or
@@ -714,18 +708,6 @@ def _wsjtx_is_primary(client_id: str) -> bool:
         return False
     lbl = _wsjtx_spotter_label(client_id).upper()
     return any(lbl.startswith(p.upper()) for p in WSJTX_PRIMARY_LABELS)
-
-
-def _wsjtx_is_stage_only(client_id: str) -> bool:
-    """True if this instance should be STAGED (Configure, prefill only, no auto-TX)
-    rather than WORKED (Reply, which auto-transmits). Decodium keys immediately on
-    an inbound Reply; staging keeps keying a deliberate second action (safe cockpit,
-    no surprise TX into the amp). Match = case-insensitive label prefix
-    (WSJTX_STAGE_ONLY_LABELS; default DEC* = Decodium)."""
-    if not WSJTX_STAGE_ONLY_LABELS:
-        return False
-    lbl = _wsjtx_spotter_label(client_id).upper()
-    return any(lbl.startswith(p.upper()) for p in WSJTX_STAGE_ONLY_LABELS)
 
 
 def _wsjtx_state_update(client_id: str, parsed: dict, source_addr: tuple):
@@ -7579,10 +7561,7 @@ document.addEventListener("mousedown", (ev) => {
   }).then(r => r.json()).then(j => {
     if (j.ok) {
       console.log(`tuned ${call} on ${freq}: ${j.message || ''}`);
-      if (j.staged_no_tx) {
-        // Decodium (or other stage-only): prefilled but NOT keyed — deliberate TX.
-        grayToast(`⏳ staged ${call} — prefilled, NOT transmitting (Enable TX to work)`, "amber");
-      } else if (j.primary_missed) {
+      if (j.primary_missed) {
         const pl = j.primary_label || "primary decoder";
         grayToast(`⚑ ${pl} missed ${call} — working via ${j.worked_via}`, "amber");
       }
@@ -10099,37 +10078,6 @@ class Handler(BaseHTTPRequestHandler):
                 spot_snr = cached.get("snr", -15) if cached else -15
                 if spot_snr is None:
                     spot_snr = -15
-
-            # STAGE-ONLY instances (Decodium): send a Configure (set DX call +
-            # generate the standard messages) instead of a Reply — it PREFILLS but
-            # does NOT auto-transmit. Click = stage; keying stays a deliberate second
-            # action (safe cockpit / no surprise TX into the amp). WSJT-X-family
-            # falls through to the Reply ("work now") path below.
-            if _wsjtx_is_stage_only(state["client_id"]):
-                import wsjtx_udp
-                dx_grid = (cached.get("grid") if cached else "") or ""
-                try:
-                    pkt = wsjtx_udp.configure(client_id=state["client_id"],
-                                              dx_call=dx_call, dx_grid=dx_grid,
-                                              generate_messages=True)
-                    _wsjtx_send(pkt, state["source_addr"])
-                    results["ok"] = True
-                    results["staged_no_tx"] = True
-                    pre = ""
-                    if route_info["fell_through"]:
-                        pl = route_info["primary_label"] or "primary"
-                        pre = (f"⚑ {pl} missed this — staged on "
-                               f"{route_info['target_label']}. ")
-                    results["message"] = (pre + f"staged {dx_call} on {state['client_id']} "
-                                          f"via Configure — prefilled, NO auto-TX "
-                                          f"(press Enable TX to work)")
-                except Exception as e:
-                    results["ok"] = False
-                    results["message"] = f"stage (Configure) failed: {e}"
-                    log.warning("stage %s on %s: Configure FAILED: %r",
-                                dx_call, state.get("client_id"), e)
-                self._send(json.dumps(results).encode(), "application/json")
-                return
 
             # Use the original decode's time + delta_time + mode-glyph from cache
             # (stored at ingest). WSJT-X uses these as keys to find the matching
