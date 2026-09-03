@@ -6385,6 +6385,25 @@ let modeOverrides = loadModeOverrides();
 function saveModeOverrides() {
   localStorage.setItem("grayline_mode_overrides", JSON.stringify(modeOverrides));
 }
+
+// Cross-tab / cross-window live sync. awardScopes + modeOverrides are read from
+// localStorage ONCE at page load into these in-memory copies. When you change a
+// scope in ANOTHER window (Fred runs several — per-band windows), that window
+// writes localStorage but this tab's in-memory copy stays frozen — so an older
+// tab silently renders with stale scopes (a needed entity un-highlighted, e.g.
+// RI1FJL on 30m with DXCC-Mixed toggled on elsewhere but off here). The `storage`
+// event fires in every OTHER tab of this origin on a localStorage write — re-read
+// the affected copy and re-render so all open windows stay consistent.
+window.addEventListener("storage", (e) => {
+  if (e.key === "grayline_award_scopes") {
+    awardScopes = loadAwardScopes();
+    refresh();
+  } else if (e.key === "grayline_mode_overrides") {
+    modeOverrides = loadModeOverrides();
+    refresh();
+  }
+});
+
 function modeAwardActive(key) {
   if (key in modeOverrides) return !!modeOverrides[key];   // explicit user choice
   const c = modeAwardConfirmed[key];
