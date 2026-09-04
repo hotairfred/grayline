@@ -200,6 +200,18 @@ WSJTX_STATE_TTL_SEC = 60             # forget WSJT-X state if no heartbeat/statu
 # them and a new band ('AethE') needs no config change.
 WSJTX_PRIMARY_LABELS = [s.strip() for s in CONFIG.get("wsjtx_primary_labels", ["Aeth"]) if s and s.strip()]
 
+# FORCE-KEYING decoders (Decodium): a WSJT-X Reply makes them enable TX and key
+# IMMEDIATELY, ignoring the Enable-TX toggle — so a single click-to-tune would
+# surprise-transmit (into the amp). WSJT-X family (vanilla/Improved/JTDX/MSHV)
+# instead RESPECTS Enable-TX: a Reply just stages, the operator's Enable-TX is the
+# gate, so single-click is safe. Grayline therefore gates force-keying decoders
+# behind an ARM + CONFIRM (2nd click) while leaving WSJT-X single-click untouched.
+# Detected by Heartbeat version (Decodium = '1.0.x'; WSJT-X = '2.x'/'3.x') OR a
+# rig-name prefix override. Keeps vanilla sacred (Jim/Mitch unaffected).
+WSJTX_DECODIUM_LABELS = [s.strip() for s in CONFIG.get("wsjtx_decodium_labels", ["DEC"]) if s and s.strip()]
+WSJTX_DECODIUM_VERSION_RE = CONFIG.get("wsjtx_decodium_version_re", r"^1\.0\.")
+WSJTX_ARM_TIMEOUT_S = CONFIG.get("wsjtx_arm_timeout_s", 12)
+
 # N1MM / SDC-Connectors QSO logging
 # Listen for N1MM-compatible <contactinfo> UDP broadcasts (from N1MM Logger+ or
 # SDC-Connectors) and mark the station worked in real time — award pills flip
@@ -608,6 +620,9 @@ _wsjtx_last_seen: dict[str, float] = {}
 _wsjtx_last_seen_lock = threading.Lock()
 _wsjtx_transport = None  # set by the listener task on startup; reused for sends
 _wsjtx_loop = None       # asyncio event loop owning _wsjtx_transport (for threadsafe sends from the HTTP thread)
+_wsjtx_version: dict[str, str] = {}   # client_id -> Heartbeat version string (decoder-software ID; Decodium='1.0.x')
+_wsjtx_arm_pending: dict = {}         # arm_key(client_id,call,band) -> arm_time; force-key decoder confirm gate
+_wsjtx_arm_lock = threading.Lock()
 
 # FT8 message text → spotted callsign + grid extractor.
 # Standard message forms:
@@ -708,6 +723,21 @@ def _wsjtx_is_primary(client_id: str) -> bool:
         return False
     lbl = _wsjtx_spotter_label(client_id).upper()
     return any(lbl.startswith(p.upper()) for p in WSJTX_PRIMARY_LABELS)
+
+
+def _wsjtx_is_decodium(client_id: str) -> bool:
+    """True if this instance FORCE-KEYS on a Reply (Decodium) and therefore needs the
+    arm/confirm gate on click-to-tune. WSJT-X family respects Enable-TX (single-click
+    safe) → returns False. Detected by Heartbeat version (Decodium reports '1.0.x';
+    WSJT-X/Improved/JTDX/MSHV report '2.x'/'3.x') OR a rig-name prefix override
+    (WSJTX_DECODIUM_LABELS). Version wins (rename-proof) when a Heartbeat's been seen."""
+    ver = _wsjtx_version.get(client_id, "")
+    if ver and WSJTX_DECODIUM_VERSION_RE and re.match(WSJTX_DECODIUM_VERSION_RE, ver):
+        return True
+    if not WSJTX_DECODIUM_LABELS:
+        return False
+    lbl = _wsjtx_spotter_label(client_id).upper()
+    return any(lbl.startswith(p.upper()) for p in WSJTX_DECODIUM_LABELS)
 
 
 def _wsjtx_state_update(client_id: str, parsed: dict, source_addr: tuple):
@@ -2991,7 +3021,13 @@ def _wsjtx_handle_datagram(data: bytes, addr: tuple):
             _ingest_wsjtx_decode(parsed, addr)
         elif msg_type == MSG_QSO_LOGGED:
             _ingest_wsjtx_qso_logged(parsed)
-        # Heartbeat: no-op (the source addr is already captured via Status).
+        elif msg_type == MSG_HEARTBEAT:
+            # Capture the decoder-software version so click-to-tune can tell a
+            # force-keying decoder (Decodium, version '1.0.x') from an Enable-TX-
+            # respecting one (WSJT-X family, '2.x'/'3.x') and gate accordingly.
+            _v = parsed.get("version")
+            if _v:
+                _wsjtx_version[parsed["client_id"]] = _v
     except Exception as e:
         log.warning("WSJT-X handler error: %s (data=%d bytes)", e, len(data))
 
@@ -7580,7 +7616,10 @@ document.addEventListener("mousedown", (ev) => {
   }).then(r => r.json()).then(j => {
     if (j.ok) {
       console.log(`tuned ${call} on ${freq}: ${j.message || ''}`);
-      if (j.primary_missed) {
+      if (j.armed) {
+        // Force-keying decoder (Decodium): first click armed it — click again to fire.
+        grayToast(`⚡ ARMED ${call} — click AGAIN to WORK (will transmit)`, "amber");
+      } else if (j.primary_missed) {
         const pl = j.primary_label || "primary decoder";
         grayToast(`⚑ ${pl} missed ${call} — working via ${j.worked_via}`, "amber");
       }
@@ -10097,6 +10136,32 @@ class Handler(BaseHTTPRequestHandler):
                 spot_snr = cached.get("snr", -15) if cached else -15
                 if spot_snr is None:
                     spot_snr = -15
+
+            # ARM/CONFIRM gate for force-keying decoders (Decodium): a Reply keys it
+            # IMMEDIATELY (ignores Enable-TX), so a single click would surprise-TX into
+            # the amp. First click ARMS (sends nothing); a 2nd click on the SAME call
+            # within WSJTX_ARM_TIMEOUT_S CONFIRMS and falls through to send the Reply.
+            # WSJT-X family respects Enable-TX (single-click safe) and skips this whole
+            # gate — vanilla stays exactly as it was.
+            if _wsjtx_is_decodium(state["client_id"]):
+                arm_key = (state["client_id"], dx_call, spot_band)
+                now_s = time.time()
+                with _wsjtx_arm_lock:
+                    prev = _wsjtx_arm_pending.get(arm_key)
+                    confirmed = prev is not None and (now_s - prev) <= WSJTX_ARM_TIMEOUT_S
+                    if confirmed:
+                        _wsjtx_arm_pending.pop(arm_key, None)   # -> fall through and fire
+                    else:
+                        _wsjtx_arm_pending[arm_key] = now_s     # arm; await 2nd click
+                if not confirmed:
+                    results["ok"] = True
+                    results["armed"] = True
+                    results["message"] = (f"⚡ ARMED {dx_call} on {state['client_id']} — "
+                                          f"click AGAIN within {WSJTX_ARM_TIMEOUT_S}s to WORK "
+                                          f"(will TRANSMIT). Decodium keys immediately on send.")
+                    self._send(json.dumps(results).encode(), "application/json")
+                    return
+                # confirmed: fall through to the Reply send below (this fires TX)
 
             # Use the original decode's time + delta_time + mode-glyph from cache
             # (stored at ingest). WSJT-X uses these as keys to find the matching

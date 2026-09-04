@@ -523,6 +523,26 @@ def parse_qso_logged(data):
     return out
 
 
+def parse_heartbeat(data):
+    """Parse a Heartbeat message (type 0). Returns dict with client_id, max_schema,
+    version, revision — or None on header error. The `version` string identifies the
+    decoder software: Decodium reports '1.0.x', while WSJT-X / Improved / JTDX / MSHV
+    all report '2.x' or '3.x'. Grayline uses this to tell a force-keying decoder
+    (Decodium) from an Enable-TX-respecting one (WSJT-X family)."""
+    hdr = parse_header(data)
+    if hdr is None or hdr[0] != MSG_HEARTBEAT:
+        return None
+    _, client_id, off = hdr
+    out = {'client_id': client_id}
+    try:
+        out['max_schema'], off = _decode_quint32(data, off)
+        out['version'], off = _decode_utf8_string(data, off)
+        out['revision'], off = _decode_utf8_string(data, off)
+    except (struct.error, IndexError):
+        pass
+    return out
+
+
 def parse_message(data):
     """Generic dispatcher — peek at message type and route to the appropriate parser.
 
@@ -533,6 +553,8 @@ def parse_message(data):
     if hdr is None:
         return None, None
     msg_type = hdr[0]
+    if msg_type == MSG_HEARTBEAT:
+        return msg_type, parse_heartbeat(data)
     if msg_type == MSG_STATUS:
         return msg_type, parse_status(data)
     if msg_type == MSG_DECODE:
