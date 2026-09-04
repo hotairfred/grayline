@@ -9777,7 +9777,12 @@ class Handler(BaseHTTPRequestHandler):
             elif _decid:
                 _host = _decid[1][0]
                 _decodium_ws_cmd(_host, "setDxCall", {"call": _calle})   # ensure staged
-                _okt, _it = _decodium_ws_cmd(_host, "startTx")           # KEY
+                # startTx runs Decodium's auto-sequencer (Tx1->report->RR73->73). Which
+                # message it OPENS on (Tx1 grid vs Tx2 report/skip-grid) is Decodium's
+                # own sequencer default — the WS API has no "start-at-Tx1" lever
+                # (sendTx{1} is a verified one-shot that stalls). Grid-first is therefore
+                # a Decodium setting (Tx2QSO), not something Grayline can force here.
+                _okt, _it = _decodium_ws_cmd(_host, "startTx")           # KEY (auto-seq)
                 _rese = {"ok": bool(_okt), "call": _calle, "client": _decid[0],
                          "decodium": ("startTx ok" if _okt else "startTx ERR: " + _it)}
                 log.info("wsjtx_enable (Decodium): %s -> %s startTx=%s", _calle, _decid[0], _okt)
