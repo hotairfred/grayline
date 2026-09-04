@@ -201,16 +201,19 @@ WSJTX_STATE_TTL_SEC = 60             # forget WSJT-X state if no heartbeat/statu
 WSJTX_PRIMARY_LABELS = [s.strip() for s in CONFIG.get("wsjtx_primary_labels", ["Aeth"]) if s and s.strip()]
 
 # FORCE-KEYING decoders (Decodium): a WSJT-X Reply makes them enable TX and key
-# IMMEDIATELY, ignoring the Enable-TX toggle — so a single click-to-tune would
-# surprise-transmit (into the amp). WSJT-X family (vanilla/Improved/JTDX/MSHV)
-# instead RESPECTS Enable-TX: a Reply just stages, the operator's Enable-TX is the
-# gate, so single-click is safe. Grayline therefore gates force-keying decoders
-# behind an ARM + CONFIRM (2nd click) while leaving WSJT-X single-click untouched.
-# Detected by Heartbeat version (Decodium = '1.0.x'; WSJT-X = '2.x'/'3.x') OR a
-# rig-name prefix override. Keeps vanilla sacred (Jim/Mitch unaffected).
+# IMMEDIATELY, ignoring the Enable-TX toggle. So instead of driving Decodium with
+# Reply (which would surprise-transmit into the amp), Grayline drives it via its
+# native WebSocket command API: click = setDxCall (STAGE, no TX), Enable TX =
+# startTx (the ONLY keying action), Clear TX = setTxFreq, Halt = halt (direct, far
+# snappier than UDP HaltTx). WSJT-X family respects Enable-TX and keeps its normal
+# Reply path. Decoder detected by Heartbeat version (Decodium='1.0.x'; WSJT-X=
+# '2.x'/'3.x') OR a rig-name prefix. Keeps vanilla sacred (Jim/Mitch unaffected).
 WSJTX_DECODIUM_LABELS = [s.strip() for s in CONFIG.get("wsjtx_decodium_labels", ["DEC"]) if s and s.strip()]
 WSJTX_DECODIUM_VERSION_RE = CONFIG.get("wsjtx_decodium_version_re", r"^1\.0\.")
-WSJTX_ARM_TIMEOUT_S = CONFIG.get("wsjtx_arm_timeout_s", 12)
+# Decodium WebSocket command API: served on (web_http_port + 1) with a ?token=.
+# Token lives in gitignored config.json. Empty token => Decodium drive disabled.
+DECODIUM_WS_HTTP_PORT = int(CONFIG.get("decodium_ws_http_port", 8080))   # WS is this + 1
+DECODIUM_WS_TOKEN = CONFIG.get("decodium_ws_token", "")
 
 # N1MM / SDC-Connectors QSO logging
 # Listen for N1MM-compatible <contactinfo> UDP broadcasts (from N1MM Logger+ or
@@ -621,8 +624,6 @@ _wsjtx_last_seen_lock = threading.Lock()
 _wsjtx_transport = None  # set by the listener task on startup; reused for sends
 _wsjtx_loop = None       # asyncio event loop owning _wsjtx_transport (for threadsafe sends from the HTTP thread)
 _wsjtx_version: dict[str, str] = {}   # client_id -> Heartbeat version string (decoder-software ID; Decodium='1.0.x')
-_wsjtx_arm_pending: dict = {}         # arm_key(client_id,call,band) -> arm_time; force-key decoder confirm gate
-_wsjtx_arm_lock = threading.Lock()
 
 # FT8 message text → spotted callsign + grid extractor.
 # Standard message forms:
@@ -2951,6 +2952,62 @@ def _wsjtx_send(pkt: bytes, addr) -> None:
         s.sendto(pkt, addr)
     finally:
         s.close()
+
+
+def _decodium_ws_cmd(host: str, action: str, payload: dict | None = None, timeout: float = 3.0):
+    """Send one command to a Decodium instance's WebSocket command API and return
+    (ok, info). Decodium force-keys on a WSJT-X Reply, so Grayline drives it here
+    instead: setDxCall (stage, no TX), startTx (key), setTxFreq (clear TX), halt.
+    The WS lives on (web_http_port + 1) with a ?token= query; protocol is a single
+    fire-and-forget JSON text frame {type:cmd, action, payload}. Pure stdlib
+    RFC6455 client — no dependency added to the live service. Host is the Decodium
+    instance's own IP (from its WSJT-X source_addr)."""
+    if not DECODIUM_WS_TOKEN:
+        return False, "no decodium_ws_token configured"
+    import base64, struct
+    port = DECODIUM_WS_HTTP_PORT + 1
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET /?token={DECODIUM_WS_TOKEN} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        s = socket.create_connection((host, port), timeout=timeout)
+        s.settimeout(timeout)
+        try:
+            s.sendall(req.encode())
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                c = s.recv(1024)
+                if not c:
+                    return False, "ws closed during handshake"
+                resp += c
+            if b" 101 " not in resp.split(b"\r\n", 1)[0]:
+                return False, "ws handshake not 101 (token/port?)"
+            msg = json.dumps({"type": "cmd", "action": action,
+                              "payload": payload or {}}).encode()
+            n = len(msg)
+            mask = os.urandom(4)
+            if n < 126:
+                hdr = struct.pack("!BB", 0x81, 0x80 | n)
+            elif n < 65536:
+                hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+            else:
+                hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+            s.sendall(hdr + mask + bytes(msg[i] ^ mask[i % 4] for i in range(n)))
+            return True, f"ws {action} sent -> {host}:{port}"
+        finally:
+            s.close()
+    except Exception as e:
+        return False, f"ws {action} failed: {e}"
+
+
+def _decodium_host_for(client_id: str):
+    """Resolve a Decodium instance's IP from its tracked WSJT-X state (source_addr).
+    Returns the host string, or None if unknown."""
+    st = _wsjtx_state.get(client_id)
+    if st and st.get("source_addr"):
+        return st["source_addr"][0]
+    return None
 
 
 # WSJT-X message types a CLIENT sends TO WSJT-X (never sent *by* it): Reply(4),
@@ -7616,9 +7673,9 @@ document.addEventListener("mousedown", (ev) => {
   }).then(r => r.json()).then(j => {
     if (j.ok) {
       console.log(`tuned ${call} on ${freq}: ${j.message || ''}`);
-      if (j.armed) {
-        // Force-keying decoder (Decodium): first click armed it — click again to fire.
-        grayToast(`⚡ ARMED ${call} — click AGAIN to WORK (will transmit)`, "amber");
+      if (j.staged_no_tx) {
+        // Decodium: click stages only (setDxCall). Keying is the Enable TX button.
+        grayToast(`⏳ staged ${call} — NO TX. Press Enable TX to work.`, "amber");
       } else if (j.primary_missed) {
         const pl = j.primary_label || "primary decoder";
         grayToast(`⚑ ${pl} missed ${call} — working via ${j.worked_via}`, "amber");
@@ -9620,15 +9677,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(_rotor_status()).encode(), "application/json")
         elif self.path.startswith("/api/pick_clear_tx"):
             # Operator-triggered: pick the clearest TX audio slot from recent decodes
-            # and set it in WSJT-X via the session helper. Human-in-the-loop only.
-            if not CONFIG.get("txhelper_host"):
-                _r = {"ok": False, "error": "txhelper_host not set in config.json"}
-            else:
-                _hz, _info = _pick_clear_tx_freq()
+            # and set it on the operating decoder(s). WSJT-X family via the session
+            # helper (SETTX); Decodium via its WebSocket setTxFreq (direct). Works for
+            # Decodium even with no txhelper configured. Human-in-the-loop only.
+            _hz, _info = _pick_clear_tx_freq()
+            _r = {"ok": False, "hz": _hz, "info": _info}
+            _done = []
+            if CONFIG.get("txhelper_host"):
                 _ok, _resp = _send_txhelper("SETTX %d" % _hz)
-                _r = {"ok": _ok, "hz": _hz, "info": _info, "helper": _resp}
-                log.info("pick_clear_tx: %d Hz (%s, %d sigs) -> %s",
-                         _hz, _info.get("reason"), _info.get("signals", 0), _resp)
+                _r["helper"] = _resp
+                _done.append("wsjtx(ok)" if _ok else "wsjtx(ERR)")
+            with _wsjtx_state_lock:
+                _clients = list(_wsjtx_state.items())
+            for _cid, _st in _clients:
+                if _wsjtx_is_decodium(_cid) and _st.get("source_addr"):
+                    _okd, _ = _decodium_ws_cmd(_st["source_addr"][0], "setTxFreq", {"hz": int(_hz)})
+                    _done.append(f"{_cid}(ws{'ok' if _okd else 'ERR'})")
+            _r["ok"] = bool(_done)
+            _r["set_on"] = _done
+            log.info("pick_clear_tx: %d Hz (%s, %d sigs) -> %s",
+                     _hz, _info.get("reason"), _info.get("signals", 0), _done or "no decoders")
             self._send(json.dumps(_r).encode(), "application/json")
         elif self.path.startswith("/api/wsjtx_preload"):
             # TEST: push a Configure (type 15) to WSJT-X to preload a call+grid and
@@ -9659,63 +9727,83 @@ class Handler(BaseHTTPRequestHandler):
                     _res = {"ok": False, "error": f"send failed: {_e}"}
             self._send(json.dumps(_res).encode(), "application/json")
         elif self.path.startswith("/api/wsjtx_halt"):
-            # Halt Tx (msg 8) to the connected WSJT-X — immediate stop. Wired to
-            # the per-station "Halt TX" button. (Enable TX uses the /api/tune reply
-            # path; WSJT-X has no 'enable Tx' UDP message.)
-            import wsjtx_udp, socket
-            # Halt should stop whoever is actually keying — prefer the transmitting
-            # instance, else the primary decoder (not just "first instance").
-            _sth = _wsjtx_primary_state(prefer_tx=True)
-            if not _sth:
-                _resh = {"ok": False, "error": "no WSJT-X client connected (source_addr unknown)"}
-            else:
-                try:
-                    _pkth = wsjtx_udp.halt_tx(client_id=_sth["client_id"], auto_only=False)
-                    _wsjtx_send(_pkth, _sth["source_addr"])
-                    _resh = {"ok": True, "sent_to": list(_sth["source_addr"])}
-                    log.info("wsjtx_halt: Halt Tx -> %s (client %s)", _sth["source_addr"], _sth["client_id"])
-                except Exception as _e:
-                    _resh = {"ok": False, "error": f"send failed: {_e}"}
+            # PANIC Halt: stop EVERY connected decoder immediately. Decodium via its
+            # WebSocket `halt` (direct engine call — far snappier than UDP HaltTx);
+            # WSJT-X family via UDP HaltTx (msg 8). Halting an idle decoder is a
+            # harmless no-op, so hitting everything is the safe panic behavior.
+            import wsjtx_udp
+            with _wsjtx_state_lock:
+                _clients = list(_wsjtx_state.items())
+            _halted = []
+            for _cid, _st in _clients:
+                _addr = _st.get("source_addr")
+                if _wsjtx_is_decodium(_cid):
+                    _okd, _ = _decodium_ws_cmd((_addr or [None])[0], "halt")
+                    _halted.append(f"{_cid}(ws{'ok' if _okd else 'ERR'})")
+                elif _addr:
+                    try:
+                        _wsjtx_send(wsjtx_udp.halt_tx(client_id=_cid, auto_only=False), _addr)
+                        _halted.append(f"{_cid}(udp)")
+                    except Exception:
+                        pass
+            _resh = {"ok": bool(_halted), "halted": _halted}
+            log.info("wsjtx_halt (panic): %s", _halted or "no clients")
             self._send(json.dumps(_resh).encode(), "application/json")
         elif self.path.startswith("/api/wsjtx_enable"):
-            # Enable TX on a selected station: Configure (msg 15) over UDP to set DX
-            # + generate the standard Tx1-6 messages, THEN click WSJT-X's Enable Tx
-            # button via the UIAutomation helper (no UDP command exists to enable Tx).
+            # Enable TX = the deliberate KEY action on a selected station.
             #   /api/wsjtx_enable?call=T77RN[&grid=JN61]
+            # Decodium: WS setDxCall (ensure staged) + startTx — this is Decodium's
+            # ONLY transmit trigger from Grayline (a click never keys it). WSJT-X
+            # family: Configure(UDP) + txhelper GENMSGS + ENABLETX (unchanged).
             from urllib.parse import urlparse, parse_qs
-            import wsjtx_udp, socket
+            import wsjtx_udp
             _qe = parse_qs(urlparse(self.path).query)
             _calle = (_qe.get("call", [""])[0] or "").strip().upper()
             _gride = (_qe.get("grid", [""])[0] or "").strip().upper()
             if not _gride and _calle:
                 _gride = (_grid_from_spot_cache(_calle) or "").strip().upper()
-            # Enable = start working this station THROUGH the primary decoder on
-            # its band (not "first instance"), so you operate via WSJT-X-Improved.
-            _ste = _wsjtx_primary_state(_band_from_spot_cache(_calle) or None)
+            _cband = _band_from_spot_cache(_calle) or None
+            # Prefer a Decodium instance on the call's band (its startTx is the keyer).
+            _decid = None
+            with _wsjtx_state_lock:
+                for _cid, _st in _wsjtx_state.items():
+                    if not (_wsjtx_is_decodium(_cid) and _st.get("source_addr")):
+                        continue
+                    _bd = dxcluster.freq_to_band((_st.get("dial_freq_hz") or 0) / 1000.0)
+                    if not _cband or _bd == _cband:
+                        _decid = (_cid, _st["source_addr"]); break
             if not _calle:
                 _rese = {"ok": False, "error": "need ?call=CALL[&grid=GRID]"}
-            elif not _ste:
-                _rese = {"ok": False, "error": "no WSJT-X client connected (source_addr unknown)"}
+            elif _decid:
+                _host = _decid[1][0]
+                _decodium_ws_cmd(_host, "setDxCall", {"call": _calle})   # ensure staged
+                _okt, _it = _decodium_ws_cmd(_host, "startTx")           # KEY
+                _rese = {"ok": bool(_okt), "call": _calle, "client": _decid[0],
+                         "decodium": ("startTx ok" if _okt else "startTx ERR: " + _it)}
+                log.info("wsjtx_enable (Decodium): %s -> %s startTx=%s", _calle, _decid[0], _okt)
             else:
-                _rese = {"ok": False, "call": _calle, "grid": _gride}
-                try:  # 1) Configure over UDP: select the station (set DX call + grid).
-                    _pkte = wsjtx_udp.configure(client_id=_ste["client_id"], dx_call=_calle,
-                                                dx_grid=_gride, generate_messages=True)
-                    _wsjtx_send(_pkte, _ste["source_addr"])
-                    _rese["configure"] = "sent"
-                except Exception as _e:
-                    _rese["configure"] = f"failed: {_e}"
-                import time as _time; _time.sleep(0.35)   # let WSJT-X apply the DX call first
-                # 2) Generate Std Msgs via helper — WSJT-X does NOT rebuild Tx1-6 off a UDP
-                #    Configure, so force it (else you'd call A71UN with the prior msg text).
-                _okg, _gresp = _send_txhelper("GENMSGS")
-                _rese["gen_msgs"] = _gresp
-                # 3) Toggle Enable Tx via helper (no UDP path exists for it).
-                _okh, _hresp = _send_txhelper("ENABLETX")
-                _rese["enable_tx"] = _hresp
-                _rese["ok"] = str(_gresp).startswith("OK") and str(_hresp).startswith("OK")
-                log.info("wsjtx_enable: %s/%s configure+GENMSGS+ENABLETX -> gen=%r en=%r",
-                         _calle, _gride, _gresp, _hresp)
+                _ste = _wsjtx_primary_state(_cband)
+                if not _ste:
+                    _rese = {"ok": False, "error": "no WSJT-X/Decodium client on that band"}
+                else:
+                    _rese = {"ok": False, "call": _calle, "grid": _gride}
+                    try:  # 1) Configure over UDP: select the station (set DX call + grid).
+                        _pkte = wsjtx_udp.configure(client_id=_ste["client_id"], dx_call=_calle,
+                                                    dx_grid=_gride, generate_messages=True)
+                        _wsjtx_send(_pkte, _ste["source_addr"])
+                        _rese["configure"] = "sent"
+                    except Exception as _e:
+                        _rese["configure"] = f"failed: {_e}"
+                    import time as _time; _time.sleep(0.35)   # let WSJT-X apply the DX call first
+                    # 2) Generate Std Msgs via helper — WSJT-X won't rebuild Tx1-6 off a UDP Configure.
+                    _okg, _gresp = _send_txhelper("GENMSGS")
+                    _rese["gen_msgs"] = _gresp
+                    # 3) Toggle Enable Tx via helper (no UDP path exists for it).
+                    _okh, _hresp = _send_txhelper("ENABLETX")
+                    _rese["enable_tx"] = _hresp
+                    _rese["ok"] = str(_gresp).startswith("OK") and str(_hresp).startswith("OK")
+                    log.info("wsjtx_enable: %s/%s configure+GENMSGS+ENABLETX -> gen=%r en=%r",
+                             _calle, _gride, _gresp, _hresp)
             self._send(json.dumps(_rese).encode(), "application/json")
         elif self.path == "/api/radar":
             # Compact PPI-scope feed for the /rotor radar overlay: one tiny record
@@ -10137,31 +10225,30 @@ class Handler(BaseHTTPRequestHandler):
                 if spot_snr is None:
                     spot_snr = -15
 
-            # ARM/CONFIRM gate for force-keying decoders (Decodium): a Reply keys it
-            # IMMEDIATELY (ignores Enable-TX), so a single click would surprise-TX into
-            # the amp. First click ARMS (sends nothing); a 2nd click on the SAME call
-            # within WSJTX_ARM_TIMEOUT_S CONFIRMS and falls through to send the Reply.
-            # WSJT-X family respects Enable-TX (single-click safe) and skips this whole
-            # gate — vanilla stays exactly as it was.
+            # Decodium: STAGE via its WebSocket API (setDxCall + tune RX to the
+            # signal). This NEVER transmits — a click only selects who to work;
+            # keying is the deliberate Enable TX button (WS startTx). We do NOT send
+            # Decodium a Reply (it force-keys on one). This replaces the old
+            # Reply/arm-confirm entirely. WSJT-X family falls through to the Reply
+            # path below (respects Enable-TX; single-click stages when TX is off).
             if _wsjtx_is_decodium(state["client_id"]):
-                arm_key = (state["client_id"], dx_call, spot_band)
-                now_s = time.time()
-                with _wsjtx_arm_lock:
-                    prev = _wsjtx_arm_pending.get(arm_key)
-                    confirmed = prev is not None and (now_s - prev) <= WSJTX_ARM_TIMEOUT_S
-                    if confirmed:
-                        _wsjtx_arm_pending.pop(arm_key, None)   # -> fall through and fire
-                    else:
-                        _wsjtx_arm_pending[arm_key] = now_s     # arm; await 2nd click
-                if not confirmed:
-                    results["ok"] = True
-                    results["armed"] = True
-                    results["message"] = (f"⚡ ARMED {dx_call} on {state['client_id']} — "
-                                          f"click AGAIN within {WSJTX_ARM_TIMEOUT_S}s to WORK "
-                                          f"(will TRANSMIT). Decodium keys immediately on send.")
-                    self._send(json.dumps(results).encode(), "application/json")
-                    return
-                # confirmed: fall through to the Reply send below (this fires TX)
+                host = _decodium_host_for(state["client_id"]) or (state.get("source_addr") or [None])[0]
+                ok1, info1 = _decodium_ws_cmd(host, "setDxCall", {"call": dx_call})
+                if ok1 and audio_hz > 0:
+                    _decodium_ws_cmd(host, "setRxFreq", {"hz": int(audio_hz)})  # tune RX to them
+                results["ok"] = bool(ok1)
+                results["staged_no_tx"] = True
+                pre = ""
+                if route_info["fell_through"]:
+                    pl = route_info["primary_label"] or "primary"
+                    pre = f"⚑ {pl} missed this — staged on {route_info['target_label']}. "
+                if ok1:
+                    results["message"] = (pre + f"staged {dx_call} on {state['client_id']} "
+                                          f"— NO TX; press Enable TX to work")
+                else:
+                    results["message"] = f"Decodium stage FAILED: {info1}"
+                self._send(json.dumps(results).encode(), "application/json")
+                return
 
             # Use the original decode's time + delta_time + mode-glyph from cache
             # (stored at ingest). WSJT-X uses these as keys to find the matching
