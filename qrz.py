@@ -17,6 +17,8 @@ import xml.etree.ElementTree as ET
 from typing import Optional
 from urllib.parse import quote
 
+import ssl_ctx
+
 log = logging.getLogger(__name__)
 
 _QRZ_URL = 'https://xmldata.qrz.com/xml/current/'
@@ -83,7 +85,7 @@ class QRZLookup:
         url = (f'{_QRZ_URL}?username={quote(self.username)}'
                f';password={quote(self.password)};agent=gtbridge')
         try:
-            resp = urllib.request.urlopen(url, timeout=10)
+            resp = urllib.request.urlopen(url, timeout=10, context=ssl_ctx.context())
             root = self._parse_xml(resp.read().decode())
             err = root.findtext('.//Session/Error')
             if err:
@@ -115,7 +117,7 @@ class QRZLookup:
 
         url = f'{_QRZ_URL}?s={self._session_key};callsign={quote(callsign)}'
         try:
-            resp = urllib.request.urlopen(url, timeout=10)
+            resp = urllib.request.urlopen(url, timeout=10, context=ssl_ctx.context())
             root = self._parse_xml(resp.read().decode())
 
             err = root.findtext('.//Session/Error')
@@ -160,7 +162,7 @@ class QRZLookup:
             return _LOOKUP_FAILED
         url = f'{_QRZ_URL}?s={self._session_key};callsign={quote(callsign)}'
         try:
-            resp = urllib.request.urlopen(url, timeout=10)
+            resp = urllib.request.urlopen(url, timeout=10, context=ssl_ctx.context())
             root = self._parse_xml(resp.read().decode())
             err = root.findtext('.//Session/Error')
             if err:

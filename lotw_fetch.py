@@ -29,6 +29,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import ssl_ctx
+
 _BASE_DIR = Path(__file__).resolve().parent
 SECRETS_PATH = _BASE_DIR / "secrets.json"
 STATE_PATH = _BASE_DIR / "lotw_state.json"
@@ -103,7 +105,8 @@ def build_url(user: str, pw: str, qslsince: str, mode: str = "fetch") -> str:
 
 def fetch(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "Grayline/0.1"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
+    with urllib.request.urlopen(req, timeout=TIMEOUT_SEC,
+                                context=ssl_ctx.context()) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 

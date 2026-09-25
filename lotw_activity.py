@@ -26,6 +26,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import ssl_ctx
+
 log = logging.getLogger("grayline.lotw_activity")
 
 URL = "https://lotw.arrl.org/lotw-user-activity.csv"
@@ -82,7 +84,8 @@ def _download_and_parse() -> bool:
     global _CALLS, _FETCHED
     try:
         req = urllib.request.Request(URL, headers={"User-Agent": "Grayline/1.0"})
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT,
+                                    context=ssl_ctx.context()) as r:
             text = r.read().decode("utf-8", errors="replace")
         calls = _parse_csv(text)
         if len(calls) < 1000:   # sanity: the real list is ~230k; a tiny result = bad fetch

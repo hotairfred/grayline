@@ -32,6 +32,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import ssl_ctx
+
 _BASE_DIR = Path(__file__).resolve().parent
 SECRETS_PATH = _BASE_DIR / "secrets.json"
 OUTPUT_PATH = _BASE_DIR / "qrz_logbook.json"
@@ -59,7 +61,7 @@ def load_api_key() -> str:
 def fetch_logbook(api_key: str, action: str = "FETCH") -> str:
     url = f"{QRZ_API_URL}?KEY={urllib.parse.quote(api_key)}&ACTION={action}"
     print(f"GET {QRZ_API_URL}?KEY=<redacted>&ACTION={action}", file=sys.stderr)
-    resp = urllib.request.urlopen(url, timeout=120)
+    resp = urllib.request.urlopen(url, timeout=120, context=ssl_ctx.context())
     body = resp.read().decode("utf-8", errors="replace")
     if "invalid api key" in body.lower():
         raise RuntimeError("QRZ rejected the API key as invalid")
