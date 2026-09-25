@@ -40,6 +40,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import ssl_ctx
+
 log = logging.getLogger("grayline.uploads")
 
 _BASE_DIR = Path(__file__).resolve().parent
@@ -78,7 +80,8 @@ def _http_post(url: str, body_dict: dict, retry_on_timeout: bool = True) -> tupl
     while True:
         attempt += 1
         try:
-            resp = urllib.request.urlopen(req, timeout=HTTP_TIMEOUT)
+            resp = urllib.request.urlopen(req, timeout=HTTP_TIMEOUT,
+                                          context=ssl_ctx.context())
             return resp.status, resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace")

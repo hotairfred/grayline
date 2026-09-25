@@ -41,6 +41,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import ssl_ctx
+
 _BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_PATH = _BASE_DIR / "data" / "ffma_rarity.json"
 API_URL = "https://gridzilla.us/api/map/aggregates/ffma_most_needed"
@@ -66,7 +68,7 @@ def _tier(pct: float) -> str:
 def fetch() -> dict:
     """Fetch + validate the Gridzilla aggregate. Raises on anything suspicious."""
     req = urllib.request.Request(API_URL, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=30, context=ssl_ctx.context()) as r:
         payload = json.loads(r.read().decode("utf-8"))
 
     grids = payload.get("grids")

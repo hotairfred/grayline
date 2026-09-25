@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
+import ssl_ctx
 import dxcluster
 import flexradio
 import logbook_uploads
@@ -3761,7 +3762,7 @@ def _send_pushover(title: str, message: str, priority: int = 0) -> bool:
     }).encode()
     try:
         req = urllib.request.Request("https://api.pushover.net/1/messages.json", data=data)
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with urllib.request.urlopen(req, timeout=8, context=ssl_ctx.context()) as r:
             r.read()
         return True
     except Exception as e:
@@ -5033,7 +5034,7 @@ def clublog_matches_refresh_loop():
                         q = urllib.parse.urlencode({"api": api, "email": email,
                                                     "password": pw, "callsign": cs})
                         with urllib.request.urlopen("https://clublog.org/getmatches.php?" + q,
-                                                    timeout=60) as r:
+                                                    timeout=60, context=ssl_ctx.context()) as r:
                             data = r.read().decode("utf-8")
                         matches = json.loads(data)
                         if isinstance(matches, list):
@@ -5065,7 +5066,7 @@ def dxcc_rarity_refresh_loop():
             age = INTERVAL + 1  # missing cache -> fetch now
         if age >= INTERVAL:
             try:
-                with urllib.request.urlopen(url, timeout=30) as r:
+                with urllib.request.urlopen(url, timeout=30, context=ssl_ctx.context()) as r:
                     data = r.read().decode("utf-8")
                 rank2num = json.loads(data)
                 if isinstance(rank2num, dict) and len(rank2num) > 100:
@@ -5372,7 +5373,7 @@ def adxo_refresh_loop():
         if (time.time() - _ADXO_STAMP) >= interval:
             try:
                 req = urllib.request.Request(ADXO_URL, headers={"User-Agent": _ADXO_UA})
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with urllib.request.urlopen(req, timeout=30, context=ssl_ctx.context()) as r:
                     html_text = r.read().decode("iso-8859-1", errors="replace")
                 ops = _adxo_parse(html_text)
                 if len(ops) >= 5:

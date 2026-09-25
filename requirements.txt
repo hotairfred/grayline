@@ -1,2 +1,3 @@
 # Grayline runtime dependencies — everything else is the Python standard library.
 paho-mqtt   # MQTT client for peer-copies (PSKReporter's public MQTT firehose); paho 1.x and 2.x both work
+certifi     # CA bundle for HTTPS fetches (PSKReporter/LoTW/QRZ/Club Log/Gridzilla) — immunizes fresh Python installs against CERTIFICATE_VERIFY_FAILED (esp. macOS python.org). Optional: ssl_ctx.py falls back to the system store if absent.

@@ -23,6 +23,8 @@ import threading
 import time
 import urllib.request
 
+import ssl_ctx
+
 log = logging.getLogger("grayline.psk_heard")
 
 # rronly=1 -> reception reports only (skip the multi-MB active-monitor firehose).
@@ -43,7 +45,8 @@ def _fetch(call: str) -> str | None:
         req = urllib.request.Request(
             URL.format(call=urllib.request.quote(call)),
             headers={"User-Agent": "Grayline/1.0 (ham dashboard)"})
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT,
+                                    context=ssl_ctx.context()) as r:
             return r.read().decode("utf-8", "replace")
     except Exception as e:
         log.warning("PSKReporter fetch failed: %s", e)
