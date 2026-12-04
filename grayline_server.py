@@ -10447,9 +10447,21 @@ def start_mdns_advertisement():
         return
     try:
         from zeroconf import Zeroconf, ServiceInfo
-    except ImportError:
-        log.info("mDNS: `zeroconf` not installed — skipping %s.local advert "
-                 "(pip install zeroconf to enable)", MDNS_NAME)
+    except ModuleNotFoundError:
+        import sys
+        log.info("mDNS: `zeroconf` not installed for THIS interpreter (%s) — "
+                 "skipping %s.local advert. If pip says it's already satisfied, "
+                 "it went to a different Python; install into this one: "
+                 "%s -m pip install zeroconf",
+                 sys.executable, MDNS_NAME, sys.executable)
+        return
+    except ImportError as e:
+        import sys
+        log.warning("mDNS: `zeroconf` is present but failed to import under %s "
+                    "(%s) — skipping %s.local advert. Usually a Python-version/"
+                    "ABI mismatch (e.g. a C-extension not built for this Python); "
+                    "run Grayline under a Python with a compatible zeroconf build.",
+                    sys.executable, e, MDNS_NAME)
         return
     ip = MDNS_IP or _primary_lan_ip()
     hostname = f"{MDNS_NAME}.local."
