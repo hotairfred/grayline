@@ -95,6 +95,14 @@ REQUIRE_SPOTTER_GRID = CONFIG.get("require_spotter_grid", False)
 DXCC_BANDS = {"160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"}
 GRID_BANDS = {"6m", "2m", "1.25m", "70cm", "33cm", "23cm", "13cm", "9cm", "6cm", "3cm"}
 HTTP_PORT = CONFIG.get("http_port", 8080)
+# mDNS / Bonjour self-advertisement: publish "<mdns_name>.local" on the LAN so
+# the dashboard answers at e.g. http://grayline.local instead of making you
+# hunt for the server's IP. Needs the optional `zeroconf` package; silently
+# skipped if it isn't installed. Link-local only: works on the same subnet,
+# NOT across routers or over Tailscale/VPN (mDNS multicast isn't routed).
+MDNS_ENABLED = CONFIG.get("mdns_enabled", True)
+MDNS_NAME = CONFIG.get("mdns_name", "grayline")   # -> "<name>.local"
+MDNS_IP = CONFIG.get("mdns_ip", "")               # "" = auto-detect primary LAN IP
 # Spot lifetimes, by mode class. CW/Phone/other spots stay useful for a while —
 # the station tends to sit on frequency calling CQ. Digital (FT8/FT4) is "while
 # the iron is hot": a decode minutes old usually means the station finished its
@@ -184,6 +192,20 @@ _peer_activity: dict = {}                # PEER(upper) -> {working, exchange, me
 _peer_activity_lock = threading.Lock()
 WSJTX_LISTEN_HOST = "0.0.0.0"
 WSJTX_LISTEN_PORT = CONFIG.get("wsjtx_listen_port", 2237)             # WSJT-X default UDP server port
+# WSJT-X can be told to MULTICAST its UDP stream (so GridTracker, Grayline, …
+# all hear it at once). GridTracker joins the multicast group explicitly; a
+# bare 0.0.0.0 bind does NOT join, so Grayline would silently miss a multicast
+# feed — it only ever caught one via an all-hosts quirk that newer network
+# stacks drop. We therefore JOIN the configured groups with IP_ADD_MEMBERSHIP.
+# 224.0.0.1 is the all-hosts link-local group WSJT-X uses for multicast by
+# default. Set [] for pure unicast/broadcast (the old behavior). Joining is
+# purely additive — unicast and broadcast still arrive either way.
+WSJTX_MULTICAST_GROUPS = [g for g in CONFIG.get("wsjtx_multicast_groups", ["224.0.0.1"]) if g]
+# Interface IP to join the group on. "0.0.0.0" lets the kernel pick the default
+# multicast interface — correct for a single-NIC host. On a multi-homed box
+# (LAN NIC + a Tailscale/VPN iface) set this to the LAN IP so the join lands on
+# the interface WSJT-X's multicast actually arrives on.
+WSJTX_MULTICAST_IFACE = CONFIG.get("wsjtx_multicast_iface", "0.0.0.0")
 # Mirror every received WSJT-X UDP datagram (verbatim) to these hosts, so other
 # consumers (e.g. GridTracker on another machine) see the same live stream and
 # you can compare worked/needed status side-by-side. List of [host, port].
@@ -3110,14 +3132,43 @@ class _WsjtxProtocol(asyncio.DatagramProtocol):
         log.info("WSJT-X UDP listener closed (%s)", exc)
 
 
+def _make_wsjtx_socket():
+    """Build the WSJT-X UDP receive socket: bind the listen port and JOIN any
+    configured multicast groups, so a MULTICAST WSJT-X feed is actually
+    received (a bare 0.0.0.0 bind never joins a group). Reusable address/port
+    so other consumers (GridTracker) can co-bind the same port on this host.
+    Unicast and broadcast keep working regardless — the join is additive."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+    # Bind all interfaces so unicast AND any joined multicast are both delivered.
+    sock.bind((WSJTX_LISTEN_HOST, WSJTX_LISTEN_PORT))
+    for group in WSJTX_MULTICAST_GROUPS:
+        try:
+            # mreq = 4-byte group addr + 4-byte interface addr (no struct needed)
+            mreq = socket.inet_aton(group) + socket.inet_aton(WSJTX_MULTICAST_IFACE)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            log.info("WSJT-X: joined multicast group %s (iface %s) on udp/%d",
+                     group, WSJTX_MULTICAST_IFACE, WSJTX_LISTEN_PORT)
+        except OSError as e:
+            log.warning("WSJT-X: could not join multicast group %s (%s) — "
+                        "unicast/broadcast still work", group, e)
+    sock.setblocking(False)
+    return sock
+
+
 async def wsjtx_listener_task():
-    """Bind UDP socket on WSJTX_LISTEN_HOST:WSJTX_LISTEN_PORT and process
-    incoming Heartbeat/Status/Decode messages from any WSJT-X instance
-    configured to send broadcasts here. Runs for the process lifetime."""
+    """Bind the WSJT-X UDP port and process incoming Heartbeat/Status/Decode
+    messages from any WSJT-X instance sending here — unicast, broadcast, OR
+    multicast (we join WSJTX_MULTICAST_GROUPS). Runs for the process lifetime."""
     loop = asyncio.get_running_loop()
+    sock = _make_wsjtx_socket()
     transport, _protocol = await loop.create_datagram_endpoint(
-        _WsjtxProtocol,
-        local_addr=(WSJTX_LISTEN_HOST, WSJTX_LISTEN_PORT))
+        _WsjtxProtocol, sock=sock)
     try:
         while True:
             await asyncio.sleep(3600)  # task body — protocol handles datagrams
@@ -10366,6 +10417,77 @@ def serve_http():
     srv.serve_forever()
 
 
+_zeroconf = None   # held for the process lifetime so the mDNS advert persists
+_zc_info = None
+
+
+def _primary_lan_ip() -> str:
+    """Best-effort primary outbound IPv4 of this host. No packets are sent —
+    connect() on a UDP socket merely resolves the routing source address."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.168.255.255", 9))   # arbitrary unrouted dst; picks a route
+        return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def start_mdns_advertisement():
+    """Advertise http://<MDNS_NAME>.local on the LAN via mDNS so the dashboard
+    is reachable by name instead of IP. No-op (with a log line) if disabled or
+    if the optional `zeroconf` package is absent. The Zeroconf object is held in
+    a module global so its background responder lives for the whole process."""
+    global _zeroconf, _zc_info
+    if not MDNS_ENABLED:
+        return
+    try:
+        from zeroconf import Zeroconf, ServiceInfo
+    except ImportError:
+        log.info("mDNS: `zeroconf` not installed — skipping %s.local advert "
+                 "(pip install zeroconf to enable)", MDNS_NAME)
+        return
+    ip = MDNS_IP or _primary_lan_ip()
+    hostname = f"{MDNS_NAME}.local."
+    try:
+        # Registering a _http._tcp service with server=<name>.local. publishes
+        # the A record (<name>.local -> ip) that a browser needs to resolve
+        # http://<name>.local, and makes Grayline browsable as an HTTP service.
+        info = ServiceInfo(
+            "_http._tcp.local.",
+            f"{MDNS_NAME}._http._tcp.local.",
+            addresses=[socket.inet_aton(ip)],
+            port=HTTP_PORT,
+            properties={"path": "/"},
+            server=hostname,
+        )
+        _zeroconf = Zeroconf()
+        _zeroconf.register_service(info)
+        _zc_info = info
+        log.info("mDNS: advertising http://%s:%d/ -> %s",
+                 hostname.rstrip("."), HTTP_PORT, ip)
+    except Exception as e:
+        log.warning("mDNS: could not advertise %s (%s) — reach Grayline by IP",
+                    hostname.rstrip("."), e)
+
+
+def stop_mdns_advertisement():
+    """Politely withdraw the mDNS advert on shutdown (best-effort)."""
+    global _zeroconf
+    if _zeroconf is not None:
+        try:
+            if _zc_info is not None:
+                _zeroconf.unregister_service(_zc_info)
+            _zeroconf.close()
+        except Exception:
+            pass
+        _zeroconf = None
+
+
 # ---------------- main ----------------
 async def on_spot(spot, cluster_name):
     add_spot(spot, cluster_name)
@@ -10455,6 +10577,7 @@ async def main():
 
     lotw_activity.start_background_refresh()   # loads cache instantly, refreshes if >7 days stale
     threading.Thread(target=serve_http, daemon=True).start()
+    start_mdns_advertisement()   # publish http://<mdns_name>.local on the LAN
     threading.Thread(target=purge_loop, daemon=True).start()
     threading.Thread(target=qrz_cache_reload_loop, daemon=True).start()
     threading.Thread(target=qrz_lookup_worker, daemon=True).start()
@@ -10519,6 +10642,7 @@ async def main():
     try:
         await client.connect()
     finally:
+        stop_mdns_advertisement()
         for t in (flex_task, flex_inject_task, wsjtx_task, n1mm_task):
             if t and not t.done():
                 t.cancel()

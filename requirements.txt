@@ -1,3 +1,4 @@
 # Grayline runtime dependencies — everything else is the Python standard library.
 paho-mqtt   # MQTT client for peer-copies (PSKReporter's public MQTT firehose); paho 1.x and 2.x both work
 certifi     # CA bundle for HTTPS fetches (PSKReporter/LoTW/QRZ/Club Log/Gridzilla) — immunizes fresh Python installs against CERTIFICATE_VERIFY_FAILED (esp. macOS python.org). Optional: ssl_ctx.py falls back to the system store if absent.
+zeroconf    # Optional: mDNS self-advertisement so the dashboard answers http://grayline.local on the LAN (mdns_enabled). If absent, Grayline just skips the advert and you reach it by IP — no other feature depends on it.

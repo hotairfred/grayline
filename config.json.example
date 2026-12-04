@@ -7,6 +7,9 @@
   "login_commands": [],
   "require_spotter_grid": false,
   "http_port": 8080,
+  "mdns_enabled": true,
+  "mdns_name": "grayline",
+  "mdns_ip": "",
 
   "spot_ttl_sec": 600,
   "spot_ttl_digital_sec": 180,
@@ -24,6 +27,8 @@
   "peer_spots_enabled": true,
   "peer_group": [],
   "wsjtx_forward_targets": [],
+  "wsjtx_multicast_groups": ["224.0.0.1"],
+  "wsjtx_multicast_iface": "0.0.0.0",
 
   "txhelper_host": "",
   "txhelper_port": 2299,
