@@ -358,6 +358,13 @@ def normalize_spotter(spotter: str) -> str:
     return s
 
 
+# Base callsigns whose spots originate AT home — my own station plus my local
+# skimmer SSIDs (normalize_spotter() already collapses WF8Z-1/-4/etc. to WF8Z).
+# spotter_distance_mi() forces these to 0 mi so my own catches show "0 mi",
+# sort to the top of a distance sort, and always pass the local-spotter filter.
+_LOCAL_SKIMMER_BASES = {normalize_spotter(s) for s in LOCAL_SKIMMER_SPOTTERS} | {(CALLSIGN or "").upper()}
+
+
 # ---- Active QRZ lookup queue ----
 # When add_spot sees an unknown spotter, we enqueue it. A background worker
 # pops from the queue, calls QRZ's XML API (rate-limited), and writes the
@@ -3385,6 +3392,12 @@ def spotter_distance_mi(spotter: str) -> int | None:
     base = normalize_spotter(spotter)
     if not base:
         return None
+    # My own station / local skimmer sits AT home → distance 0. Short-circuits
+    # the QRZ-grid-center lookup, which otherwise lands ~tens of miles off my
+    # exact home_grid (grid-square center rounding), so my own spots read "0 mi"
+    # and sort to the top of a distance sort instead of ~29 mi down.
+    if base in _LOCAL_SKIMMER_BASES:
+        return 0
     with _qrz_cache_lock:
         grid = _qrz_cache.get(base)
     if not grid:
