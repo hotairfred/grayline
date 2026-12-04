@@ -4183,6 +4183,12 @@ def add_spot(spot, cluster_name, calling_me=False):
             (dxcc_num and (dxcc_num, band) in _co["dxcc_band"])
             or (eff_grid and band in VUCC_BANDS  # grid awards (FFMA/VUCC) are VHF+ only
                 and (eff_grid[:4].upper(), band) in _co["grid_band"])))
+        # Beacon spot? /B callsign, or an RBN/skimmer BEACON-tagged comment
+        # (catches NCDXF beacons like KH6RS/NS9RC that don't carry a /B). Just
+        # a flag — nothing downstream drops it; the live view's Beacons toggle
+        # decides whether to show them.
+        _is_beacon = (spot.dx_call or "").upper().endswith("/B") \
+            or "BEACON" in (spot.comment or "").upper()
         _cache[key] = {
             "ts": time.time(),
             "band": band,
@@ -4222,6 +4228,7 @@ def add_spot(spot, cluster_name, calling_me=False):
             "waja_pref": waja_pref,                          # JA prefecture code ("01".."47") or "" — for the WAJA pill
             "waja_status": waja_status,                      # 'new'|'worked'|'confirmed' or None (no pill)
             "comment": spot.comment[:60] if spot.comment else "",
+            "is_beacon": _is_beacon,                         # /B call or BEACON-tagged — hidden unless the Beacons toggle is on
             "time_utc": spot.time_utc,
             "source": cluster_name,                         # WSJTX-LOCAL / SPARKGAP-LOCAL / GOCLUSTER / external — drives precedence dedup
             "audio_offset_hz": getattr(spot, "audio_offset", 0) or 0,  # baseband audio offset (set for WSJT-X-sourced FT8 spots)
@@ -6262,6 +6269,7 @@ table.alerts-matrix input[type="checkbox"] { margin: 0; }
     <label style="margin-left:1em" title="WAE (Worked All Europe, DARC) — pill only when a spotted station is a WAE country you still NEED (unconfirmed). Silent on WAE countries you've already confirmed."><input type="checkbox" id="wae_on"> WAE needed</label>
     <label style="margin-left:1em" title="Re-weight FFMA grid rarity by reachability from your QTH (HOME_GRID): globally-rare grids in your single-hop Es sweet spot get discounted; far/double-hop ones amplified. Adds the Es-hop band (1H/2H) to the badge."><input type="checkbox" id="ffma_qth"> FFMA: rare for my QTH</label>
     <label style="margin-left:1em"><input type="checkbox" id="filter300"> Local spotters only (HF &le;300 mi, VHF+ &le;150 mi of __MY_GRID__)</label>
+    <label style="margin-left:1em" title="Show beacon spots — /B callsigns and BEACON-tagged skimmer spots (incl. the NCDXF beacons). Off by default: beacons are propagation markers, not workable new stations."><input type="checkbox" id="show_beacons"> &#x1F4E1; Beacons</label>
     <a href="/bands" target="_blank" rel="noopener" class="band-activity-link" title="Open the Band Activity bar graph (CW/SSB/Digital × contest bands, local-filtered) in a new tab — a contest 'which band is hot' tool, kept off the main page">&#x1F4CA; Band Activity &#x2197;</a>
     <a href="/rotor" target="_blank" rel="noopener" class="band-activity-link" title="Manual beam control (HD-73 via rotctld) — compass buttons, degree entry, stop. Opens in a new tab.">&#x1F9ED; Rotor &#x2197;</a>
     <a href="/awards" target="_blank" rel="noopener" class="band-activity-link" title="Award Dashboard — band × award × mode drill-down (DXCC / WAS / VUCC / FFMA, per band, per mode) plus the 10-band DXCC rollup. Green=confirmed, amber=worked-pending, red=needed. The FFMA grid map is one selection here. Opens in a new tab.">&#x1F3C6; Awards &#x2197;</a>
@@ -6451,6 +6459,15 @@ const ffmaQthCB = document.getElementById("ffma_qth");
 ffmaQthCB.checked = localStorage.getItem("grayline_ffma_qth") === "1";
 ffmaQthCB.addEventListener("change", () => {
   localStorage.setItem("grayline_ffma_qth", ffmaQthCB.checked ? "1" : "0");
+  refresh();
+});
+
+// Beacons: hide /B and BEACON-tagged spots by default (propagation markers, not
+// workable new stuff). Toggle on to see them. Per-viewer localStorage pref.
+const beaconsCB = document.getElementById("show_beacons");
+beaconsCB.checked = localStorage.getItem("grayline_show_beacons") === "1";   // default OFF = beacons hidden
+beaconsCB.addEventListener("change", () => {
+  localStorage.setItem("grayline_show_beacons", beaconsCB.checked ? "1" : "0");
   refresh();
 });
 
@@ -7256,6 +7273,7 @@ async function refresh() {
   }
   const filterOn = filterCB.checked;
   const showWanted = showWantedCB.checked;
+  const showBeacons = beaconsCB.checked;
   let filteredOut = 0;
 
   // Re-render settings panel with current modes-seen
@@ -7268,6 +7286,7 @@ async function refresh() {
     if (disabledBands.has(s.band)) { filteredOut++; return false; }
     if (disabledModes.has(s.mode)) { filteredOut++; return false; }
     if (showWanted && !anyScopeNeeded(s) && !s.card_upgrade) { filteredOut++; return false; }
+    if (!showBeacons && s.is_beacon) { filteredOut++; return false; }
     if (filterOn) {
       if (s.distance_mi !== null && s.distance_mi !== undefined && s.distance_mi > radiusForBand(s.band)) {
         filteredOut++;
