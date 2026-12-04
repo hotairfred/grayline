@@ -7133,6 +7133,13 @@ const SPOT_SORT_KEYS = {
   dist:    s => s.distance_mi,
   age:     s => s.ts,
 };
+function spotIsMine(s) {
+  // "Mine" = my own station's spot: a *-LOCAL source (my skimmer / WSJT-X
+  // local decode) or my own callsign appearing as the spotter (own-station
+  // infrastructure spots). Same test the row styling uses to mark "us".
+  return (s.source || "").endsWith("-LOCAL")
+      || (s.spotter || "").toUpperCase().startsWith(MY_CALLSIGN);
+}
 function spotCmp(x, y) {
   if (!!x.calling_me !== !!y.calling_me) return x.calling_me ? -1 : 1;
   if (!!x.dxp_needed !== !!y.dxp_needed) return x.dxp_needed ? -1 : 1;
@@ -7147,7 +7154,16 @@ function spotCmp(x, y) {
   if (an) return 1;                           // nulls always last
   if (bn) return -1;
   const c = (typeof a === "string") ? a.localeCompare(b) : a - b;
-  return c * spotSort.dir;
+  if (c !== 0) return c * spotSort.dir;
+  // Tie-break on a distance sort: my own spots come first. A same-subsquare
+  // peer resolves to the same 0 mi as my own station (grid-center math can't
+  // tell us apart), but "my spots" means MINE on top. Direction-independent,
+  // like the calling_me / dxp priority rows above.
+  if (spotSort.col === "dist") {
+    const mx = spotIsMine(x), my = spotIsMine(y);
+    if (mx !== my) return mx ? -1 : 1;
+  }
+  return 0;
 }
 function setSpotSort(col) {
   if (spotSort.col === col) spotSort.dir = -spotSort.dir;
@@ -7455,8 +7471,7 @@ async function refresh() {
       // Local source = us. Recognizes our skimmer/WSJT-X local sources, and the
       // operator's own callsign appearing as a cluster spotter (own-station
       // infrastructure spots) so they still highlight as "us".
-      const isUs = (s.source || "").endsWith("-LOCAL")
-                || (s.spotter || "").toUpperCase().startsWith(MY_CALLSIGN);
+      const isUs = spotIsMine(s);
       const rowClass = (s.calling_me ? "calling-me " : "") + (s.dxp_needed ? "dxp-row " + (s.dxp_sticky ? "dxp-sticky " : "") : "") + (isUs ? "us-spotted" : "");
       const spotterClass = isUs ? "spotter us" : "spotter";
       const callTag = (s.calling_me ? ` <span class="callsyou" title="This station is calling YOU right now">CALLS YOU</span>` : "")
